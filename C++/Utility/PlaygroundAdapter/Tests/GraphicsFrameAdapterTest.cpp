@@ -674,32 +674,41 @@ static void verifySourceLayout()
         assert(typed.payload.pixelFormat == (format == Gdp::Mono10 ? Format::Mono10 : Format::Mono16));
         assert(storage.requestedBytes == 4U && storage.usedBytes == 4U);
     }
-    // Normal byte rasters include documented vendor BGR and standard grouped
-    // packing. The original storage pointer must be the exact typed pixel span.
-    for (const auto format : {Gdp::BGR_8BPC, Gdp::Mono12Packed, Gdp::YCbCr422_8, Gdp::YCbCr422_8_CbYCrY}) {
+    // Normal byte rasters include documented vendor BGR, standard grouped
+    // packing and exact full-scale YCbCr422 orders. The original storage pointer
+    // must be the exact typed pixel span in one physical allocation.
+    struct ByteRasterFixture { Gdp::FormatType source; Format image; };
+    for (const auto& fixture : {ByteRasterFixture{Gdp::BGR_8BPC, Format::BGR24},
+                                ByteRasterFixture{Gdp::Mono12Packed, Format::Mono12},
+                                ByteRasterFixture{Gdp::YCbCr422_8, Format::YCbCr422_8},
+                                ByteRasterFixture{Gdp::YCbCr422_8_CbYCrY, Format::YCbCr422_8_CbYCrY}}) {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet set;
         auto image = std::make_shared<GoPxLSdk::GoGdpImage>();
-        const std::vector<k8u> bytes = format == Gdp::BGR_8BPC ? std::vector<k8u>{3, 4, 5, 6, 7, 8}
-            : format == Gdp::Mono12Packed ? std::vector<k8u>{0x23, 0xC1, 0xAB}
+        const std::vector<k8u> bytes = fixture.source == Gdp::BGR_8BPC ? std::vector<k8u>{3, 4, 5, 6, 7, 8}
+            : fixture.source == Gdp::Mono12Packed ? std::vector<k8u>{0x23, 0xC1, 0xAB}
             : std::vector<k8u>{82, 90, 82, 240};
-        GoGdpMsgTests::setImageBuffer(*image, 2, 1, format,
-            format == Gdp::BGR_8BPC ? 3U : 2U, static_cast<k32u>(bytes.size()), bytes);
+        GoGdpMsgTests::setImageBuffer(*image, 2, 1, fixture.source,
+            fixture.source == Gdp::BGR_8BPC ? 3U : 2U, static_cast<k32u>(bytes.size()), bytes);
         set.Add(image);
         const auto result = convertFrame(adapter, set, storage);
         assert(result && result->sourceComponents().size() == 1U && result->images().size() == 1U);
         const auto& original = result->sourceComponents().front().payload;
         const auto& typed = result->images().front();
-        assert(original.layout.format && original.layout.format->code == static_cast<std::uint32_t>(format));
-        const bool alias = format == Gdp::BGR_8BPC || format == Gdp::Mono12Packed;
-        // GE currently has typed YCbCr interpretations but no exact source alias for them.
-        assert((typed.payload.data() == original.partBytes.front().data()) == alias);
+        assert(original.layout.format && original.layout.format->code == static_cast<std::uint32_t>(fixture.source));
+        assert(typed.payload.pixelFormat == fixture.image);
+        assert(original.partBytes.size() == 1U);
+        assert(original.partBytes.front().size() == bytes.size());
+        assert(typed.payload.pixels.size() == bytes.size());
+        assert(typed.payload.data() == original.partBytes.front().data());
         assert(std::memcmp(original.partBytes.front().data(), bytes.data(), bytes.size()) == 0);
         assert(std::memcmp(typed.payload.data(), bytes.data(), bytes.size()) == 0);
-        assert(typed.descriptor.sampleAliases.size() == (alias ? 1U : 0U));
-        assert(typed.descriptor.derivedFromSources.size() == (alias ? 0U : 1U));
-        const auto expectedBytes = alias ? bytes.size() : 2U * bytes.size();
-        assert(storage.requestedBytes == expectedBytes && storage.usedBytes == expectedBytes);
+        assert(storage.requestedBytes == bytes.size() && storage.usedBytes == bytes.size());
+        assert(typed.descriptor.sampleAliases.size() == 1U
+            && typed.descriptor.sampleAliases[0].sample == GraphicsAliasedSample::ImagePixels
+            && typed.descriptor.sampleAliases[0].sourceComponentId == result->sourceComponents().front().descriptor.id
+            && typed.descriptor.sampleAliases[0].partIndex == 0U);
+        assert(typed.descriptor.derivedFromSources.empty());
     }
     // The documented vendor BGRX code has an unused fourth channel, not alpha;
     // without a normative typed view it remains an original source only.
