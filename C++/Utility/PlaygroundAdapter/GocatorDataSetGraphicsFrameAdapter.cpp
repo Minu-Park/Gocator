@@ -1,7 +1,6 @@
 #include "GocatorDataSetGraphicsFrameAdapter.h"
 
 #include "GocatorRangeConversion.h"
-#include <GraphicsEngine/frame/GraphicsSourceView.h>
 
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpImage.h>
