@@ -697,8 +697,10 @@ static void verifySourceLayout()
         const auto& typed = result->images().front();
         assert(original.layout.format && original.layout.format->code == static_cast<std::uint32_t>(fixture.source));
         assert(typed.payload.pixelFormat == fixture.image);
+        assert(original.partBytes.size() == 1U);
+        assert(original.partBytes.front().size() == bytes.size());
+        assert(typed.payload.pixels.size() == bytes.size());
         assert(typed.payload.data() == original.partBytes.front().data());
-        assert(original.partBytes.size() == 1U && original.partBytes.front().size() == bytes.size());
         assert(std::memcmp(original.partBytes.front().data(), bytes.data(), bytes.size()) == 0);
         assert(std::memcmp(typed.payload.data(), bytes.data(), bytes.size()) == 0);
         assert(storage.requestedBytes == bytes.size() && storage.usedBytes == bytes.size());
