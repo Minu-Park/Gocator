@@ -1904,6 +1904,27 @@ int main(int argc, char** argv)
         assert(storage.requestedBytes == 4U && storage.usedBytes == 4U);
     }
 
+    // An array narrower than declared never shows a sample of the next row at the end of a row.
+    for (const bool narrowIntensity : {false, true}) {
+        GoPxLSdk::GoDataSet dataSet;
+        auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
+        GoGdpMsgTests::setUniformSurface(*surface, 2, 2,
+            {1.0, 1.0, 1.0}, {0.0, 0.0, 0.0}, {1, 2, 3, 4},
+            narrowIntensity ? std::vector<k16u>{10, 20} : std::vector<k16u>{10, 20, 30, 40},
+            narrowIntensity ? 1 : 2, 2);
+        if (!narrowIntensity) GoGdpMsgTests::setSurfaceWidth(*surface, 3);
+        dataSet.Add(surface);
+        const auto frame = convertFrameWithRejection(adapter, dataSet, localSource, rejection);
+        assert(frame && frame->ranges().size() == 1U && rejection.reason == RangeReason::TruncatedData);
+        const RangeFrame& range = frame->ranges().front().payload;
+        assert(range.width == 2 && range.height == 2);
+        expectStored(*frame, range.z.samples, 2, 2, {1.0, 2.0, 3.0, 4.0}, "narrow surface Z");
+        if (narrowIntensity) assert(!range.intensity.samples);
+        else expectStored(*frame, range.intensity.samples, 2, 2, {10.0, 20.0, 30.0, 40.0}, "narrow surface intensity");
+        const auto& parts = frame->sourceComponents().front().payload.partBytes;
+        assert(parts.size() == 2U && parts[1].size() == (narrowIntensity ? 4U : 8U));
+    }
+
     // A short sample array keeps its declared size: existing samples stay, the rest are missing.
     {
         TrackedContextSource storage;

@@ -724,6 +724,12 @@ struct RangePartPlan
         }
     }
 
+    // The samples of a missing column would be those of the next row. Columns that the array
+    // does not have are therefore not part of the grid, and a narrower intensity is not used.
+    const bool hasRows = fit->height > 1U;
+    if (hasRows) fit->width = (std::min)(fit->width, columns);
+    const bool usesIntensity = intensityBits != 0U && (!hasRows || intensityColumns >= fit->width);
+
     RangeGeometry geometry;
     geometry.width = static_cast<int>(fit->width);
     geometry.height = static_cast<int>(fit->height);
@@ -746,7 +752,7 @@ struct RangePartPlan
         geometry.zChannel = nextChannel++;
         break;
     }
-    if (intensityBits != 0U) {
+    if (usesIntensity) {
         geometry.hasIntensity = true;
         geometry.intensityChannel = nextChannel++;
         geometry.intensityBits = intensityBits;
@@ -1181,8 +1187,6 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             setField(fields.y, geometry.yChannel, input.resolution.y, input.offset.y, true);
         if (geometry.hasIntensity) {
             fields.intensity.samples = {part->sourceId, geometry.intensityChannel};
-            fields.intensity.scale = 1.0;
-            fields.intensity.offset = 0.0;
         }
         const auto given = [](const double distance) {
             return std::isfinite(distance) && distance != 0.0;
@@ -1206,8 +1210,6 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         std::optional<GraphicsFrameBuilder::Samples<float>> computedY;
         if (geometry.computedY) {
             computedY.emplace(range.addY<float>());
-            fields.y.scale = 1.0;
-            fields.y.offset = 0.0;
         }
         applyCapture(range.capture(), *part->message, stamp, sensor);
         if (geometry.computedY) {
