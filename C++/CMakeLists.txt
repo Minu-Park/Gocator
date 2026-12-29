@@ -208,11 +208,9 @@ if(GOCATOR_BUILD_PLAYGROUND_ADAPTER)
         )
     endif()
 
-    find_package(OpenMP REQUIRED COMPONENTS CXX)
     add_library(GocatorPlaygroundAdapter STATIC
         Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/GocatorDataSetGraphicsFrameAdapter.cpp
-        Utility/PlaygroundAdapter/GocatorRangeConversion.h
     )
     add_library(Gocator::PlaygroundAdapter ALIAS GocatorPlaygroundAdapter)
     target_compile_features(GocatorPlaygroundAdapter PUBLIC cxx_std_17)
@@ -225,8 +223,6 @@ if(GOCATOR_BUILD_PLAYGROUND_ADAPTER)
         PUBLIC
             gocator_core
             GraphicsEngine::Contracts
-        PRIVATE
-            OpenMP::OpenMP_CXX
     )
 
     if(GOCATOR_BUILD_TESTS)

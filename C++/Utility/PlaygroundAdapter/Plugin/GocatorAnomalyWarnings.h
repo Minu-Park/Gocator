@@ -2,7 +2,7 @@
 
 /**
  * @file GocatorAnomalyWarnings.h
- * @brief Warning texts for the conversion anomalies of one dataset.
+ * @brief Warning texts for the frame anomalies of one dataset.
  *
  * Every anomaly is composed here and logged by the device; `Device::log()` already combines
  * repeated messages, so there is no counting or Live/Single distinction in the plugin.
@@ -33,22 +33,19 @@ inline std::string rangeReasonText(const GocatorRangeRejection::Reason reason)
     return {};
 }
 
-inline std::string imageReasonText(const GraphicsImageFailure reason)
+inline std::string imageReasonText(const GocatorImageRejection::Reason reason)
 {
     switch (reason) {
-    case GraphicsImageFailure::None: return {};
-    case GraphicsImageFailure::MissingBytes: return "image data is missing";
-    case GraphicsImageFailure::InvalidDimensions: return "image dimensions are invalid";
-    case GraphicsImageFailure::UnsupportedFormat: return "image format is unsupported";
-    case GraphicsImageFailure::InvalidStride: return "image stride is invalid";
-    case GraphicsImageFailure::StrideBelowMinimum: return "image stride is below the minimum";
-    case GraphicsImageFailure::ExtentOverflow: return "image exceeds the frame size limit";
-    case GraphicsImageFailure::TruncatedBytes: return "image data is truncated";
-    case GraphicsImageFailure::UnsupportedPacking: return "image samples cannot lie in memory as declared";
-    case GraphicsImageFailure::OddWidth: return "image width is odd for its format";
-    case GraphicsImageFailure::UnsupportedConversion: return "image conversion is unsupported";
-    case GraphicsImageFailure::ExcessBytes: return "image stride is invalid";
-    case GraphicsImageFailure::StorageRefused: return {}; // deliver() reports refused memory.
+    case GocatorImageRejection::Reason::None: return {};
+    case GocatorImageRejection::Reason::MissingBytes: return "image data is missing";
+    case GocatorImageRejection::Reason::InvalidDimensions: return "image dimensions are invalid";
+    case GocatorImageRejection::Reason::UnsupportedFormat: return "image format is unsupported";
+    case GocatorImageRejection::Reason::InvalidStride: return "image stride is invalid";
+    case GocatorImageRejection::Reason::StrideBelowMinimum: return "image stride is below the minimum";
+    case GocatorImageRejection::Reason::ExtentOverflow: return "image exceeds the frame size limit";
+    case GocatorImageRejection::Reason::TruncatedBytes: return "image data is truncated";
+    case GocatorImageRejection::Reason::OddWidth: return "image width is odd for its format";
+    case GocatorImageRejection::Reason::StorageRefused: return {}; // deliver() reports refused memory.
     }
     return {};
 }
@@ -100,7 +97,7 @@ inline std::vector<std::string> anomalyWarnings(const GocatorFrameAnomalies& ano
     for (std::size_t reason = 0; reason < anomalies.imageOverflowByReason.size(); ++reason) {
         for (std::size_t seen = 0; seen < anomalies.imageOverflowByReason[reason]; ++seen) {
             GocatorImageRejection overflow;
-            overflow.reason = static_cast<GraphicsImageFailure>(reason);
+            overflow.reason = static_cast<GocatorImageRejection::Reason>(reason);
             if (std::string text = imageText(overflow); !text.empty())
                 texts.push_back(std::move(text));
         }

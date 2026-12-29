@@ -5,9 +5,10 @@
  * @brief LMI Gocator GDP dataset adapter for neutral GraphicsFrame data.
  *
  * One dataset becomes one frame with original SDK sample components and up to eight
- * interpreted images and ranges of each kind. Exact typed views alias original bytes;
- * converted samples retain explicit provenance. Unsupported interpretations keep their
- * original data without misleading image labels. Samples use the caller's frame builder.
+ * interpreted images and ranges of each kind. Images and range fields refer to the original
+ * channels; only values that are not a linear function of one sample are computed and retain
+ * explicit provenance. Unsupported interpretations keep their original data without
+ * misleading image labels. Samples use the caller's frame builder.
  */
 
 #include "GocatorTypes.h"
@@ -45,9 +46,13 @@ struct GocatorRangeRejection {
     bool rangeRetained = false;
 };
 
-/** One image-side anomaly (or a storage refusal) observed while fitting a GDP image part. */
+/** One image-side anomaly (or a storage refusal) observed for a GDP image part. */
 struct GocatorImageRejection {
-    GraphicsImageFailure reason = GraphicsImageFailure::None;
+    enum class Reason {
+        None, MissingBytes, InvalidDimensions, UnsupportedFormat, InvalidStride, StrideBelowMinimum,
+        ExtentOverflow, TruncatedBytes, OddWidth, StorageRefused
+    };
+    Reason reason = Reason::None;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint64_t frameSequence = 0;
@@ -72,7 +77,7 @@ struct GocatorFrameAnomalies {
     static constexpr std::size_t rangeReasonCount =
         static_cast<std::size_t>(GocatorRangeRejection::Reason::StorageRefused) + 1U;
     static constexpr std::size_t imageReasonCount =
-        static_cast<std::size_t>(GraphicsImageFailure::StorageRefused) + 1U;
+        static_cast<std::size_t>(GocatorImageRejection::Reason::StorageRefused) + 1U;
 
     std::array<GocatorRangeRejection, capacity> ranges{};
     std::size_t rangeCount = 0;

@@ -1,7 +1,5 @@
 #include "GocatorDataSetGraphicsFrameAdapter.h"
 
-#include "GocatorRangeConversion.h"
-
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpImage.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpMsgDef.h>
@@ -28,10 +26,31 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace
 {
-#define GRAPHICSENGINE_OMP_PARALLEL_FOR _Pragma("omp parallel for")
+constexpr double kNullSample = static_cast<double>((std::numeric_limits<std::int16_t>::min)());
+
+using ImageReason = GocatorImageRejection::Reason;
+
+/** Routes anomaly evidence to the fixed-capacity per-frame record. */
+struct AnomalySink
+{
+    GocatorFrameAnomalies* list = nullptr;
+    std::uint32_t partCount = 0;
+
+    void range(GocatorRangeRejection evidence) const noexcept
+    {
+        evidence.partCount = partCount;
+        if (list) list->add(evidence);
+    }
+
+    void image(const GocatorImageRejection& evidence) const noexcept
+    {
+        if (evidence.reason != ImageReason::None && list) list->add(evidence);
+    }
+};
 
 struct StampInfo
 {
@@ -61,34 +80,6 @@ struct StampInfo
     return std::to_string(msg.DataSetId());
 }
 
-void applyCommonFrameFields(RangeFrame& frame,
-                            const int width,
-                            const int height,
-                            const std::string& id)
-{
-    frame.width = width;
-    frame.height = height;
-    frame.lengthUnit = GraphicsLengthUnit::Millimeter;
-    frame.zScale = 1.0;
-    frame.zOffset = 0.0;
-    frame.rangeField = {
-        "gocator.range",
-        "Range",
-        "mm",
-        MeasurementValueDomain::Calibrated,
-        MeasurementSampleKind::GridSample,
-        16U};
-    frame.intensityField = {
-        "gocator.intensity",
-        "Intensity",
-        "",
-        MeasurementValueDomain::Native,
-        MeasurementSampleKind::GridSample,
-        0U};
-    frame.sensorType = "LMI Gocator";
-    frame.frameId = id;
-}
-
 [[nodiscard]] std::uint8_t intensityBitsFromItemSize(const kSize itemSize) noexcept
 {
     if (itemSize == sizeof(k8u))
@@ -116,7 +107,7 @@ struct SourceBytes
     std::size_t columns = 0;
     std::size_t itemSize = 0;
     std::size_t dataSize = 0;
-    GraphicsImageFailure failure = GraphicsImageFailure::MissingBytes;
+    ImageReason failure = ImageReason::MissingBytes;
 
     [[nodiscard]] bool valid() const noexcept { return data != nullptr && bytes != 0U; }
 
@@ -142,13 +133,13 @@ struct SourceBytes
     }
     if (columns > (std::numeric_limits<std::size_t>::max)() / itemSize)
     {
-        source.failure = GraphicsImageFailure::ExtentOverflow;
+        source.failure = ImageReason::ExtentOverflow;
         return source;
     }
     const std::size_t rowBytes = columns * itemSize;
     if (rows > (std::numeric_limits<std::size_t>::max)() / rowBytes)
     {
-        source.failure = GraphicsImageFailure::ExtentOverflow;
+        source.failure = ImageReason::ExtentOverflow;
         return source;
     }
     source.rowBytes = rowBytes;
@@ -170,6 +161,7 @@ struct SourceBytes
     return describeSource(kArray1_Data(array), 1U, kArray1_Length(array),
         kArray1_ItemSize(array), kArray1_DataSize(array));
 }
+
 /** Describes the actual SDK array view, not the original transport packet layout. */
 [[nodiscard]] GraphicsSamplePartLayout originalArrayPart(
     const SourceBytes& bytes, const bool profile, const GraphicsSampleByteOrder order)
@@ -248,120 +240,6 @@ void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& messag
     const double exposure = exposureNanoseconds(message);
     if (std::isfinite(exposure) && exposure > 0.0)
         capture.attributes.setReal(GraphicsAttributeName::ExposureTime, exposure / 1000.0, "us");
-}
-
-[[nodiscard]] GraphicsImagePixelFormat graphicsPixelFormat(
-    const GoPxLSdk::GoGdpPixelFormat::FormatType format,
-    const kCfa colorFilter)
-{
-    using GoPxLSdk::GoGdpPixelFormat;
-    switch (format)
-    {
-    case GoGdpPixelFormat::Greyscale_8BPP:
-    case GoGdpPixelFormat::Mono8:
-        return GraphicsImagePixelFormat::Mono8;
-    case GoGdpPixelFormat::Greyscale_16BPP:
-    case GoGdpPixelFormat::Mono10:
-    case GoGdpPixelFormat::Mono12:
-    case GoGdpPixelFormat::Mono14:
-    case GoGdpPixelFormat::Mono16:
-        return GraphicsImagePixelFormat::Mono16;
-    case GoGdpPixelFormat::Mono12Packed:
-        return GraphicsImagePixelFormat::Mono12;
-    case GoGdpPixelFormat::Mono10p:
-        return GraphicsImagePixelFormat::Mono10;
-    case GoGdpPixelFormat::Mono12p:
-        return GraphicsImagePixelFormat::Mono12;
-    case GoGdpPixelFormat::BayerGR8:
-        return GraphicsImagePixelFormat::BayerGR8;
-    case GoGdpPixelFormat::BayerRG8:
-        return GraphicsImagePixelFormat::BayerRG8;
-    case GoGdpPixelFormat::BayerGB8:
-        return GraphicsImagePixelFormat::BayerGB8;
-    case GoGdpPixelFormat::BayerBG8:
-        return GraphicsImagePixelFormat::BayerBG8;
-    case GoGdpPixelFormat::BayerGR10:
-        return GraphicsImagePixelFormat::BayerGR10;
-    case GoGdpPixelFormat::BayerGR10p:
-        return GraphicsImagePixelFormat::BayerGR10;
-    case GoGdpPixelFormat::BayerRG10:
-        return GraphicsImagePixelFormat::BayerRG10;
-    case GoGdpPixelFormat::BayerRG10p:
-        return GraphicsImagePixelFormat::BayerRG10;
-    case GoGdpPixelFormat::BayerGB10:
-        return GraphicsImagePixelFormat::BayerGB10;
-    case GoGdpPixelFormat::BayerGB10p:
-        return GraphicsImagePixelFormat::BayerGB10;
-    case GoGdpPixelFormat::BayerBG10:
-        return GraphicsImagePixelFormat::BayerBG10;
-    case GoGdpPixelFormat::BayerBG10p:
-        return GraphicsImagePixelFormat::BayerBG10;
-    case GoGdpPixelFormat::BayerGR12:
-        return GraphicsImagePixelFormat::BayerGR12;
-    case GoGdpPixelFormat::BayerGR12p:
-        return GraphicsImagePixelFormat::BayerGR12;
-    case GoGdpPixelFormat::BayerRG12:
-        return GraphicsImagePixelFormat::BayerRG12;
-    case GoGdpPixelFormat::BayerRG12p:
-        return GraphicsImagePixelFormat::BayerRG12;
-    case GoGdpPixelFormat::BayerGB12:
-        return GraphicsImagePixelFormat::BayerGB12;
-    case GoGdpPixelFormat::BayerGB12p:
-        return GraphicsImagePixelFormat::BayerGB12;
-    case GoGdpPixelFormat::BayerBG12:
-        return GraphicsImagePixelFormat::BayerBG12;
-    case GoGdpPixelFormat::BayerBG12p:
-        return GraphicsImagePixelFormat::BayerBG12;
-    case GoGdpPixelFormat::BayerGR12Packed:
-        return GraphicsImagePixelFormat::BayerGR12;
-    case GoGdpPixelFormat::BayerRG12Packed:
-        return GraphicsImagePixelFormat::BayerRG12;
-    case GoGdpPixelFormat::BayerGB12Packed:
-        return GraphicsImagePixelFormat::BayerGB12;
-    case GoGdpPixelFormat::BayerBG12Packed:
-        return GraphicsImagePixelFormat::BayerBG12;
-    case GoGdpPixelFormat::BayerGR16:
-        return GraphicsImagePixelFormat::BayerGR16;
-    case GoGdpPixelFormat::BayerRG16:
-        return GraphicsImagePixelFormat::BayerRG16;
-    case GoGdpPixelFormat::BayerGB16:
-        return GraphicsImagePixelFormat::BayerGB16;
-    case GoGdpPixelFormat::BayerBG16:
-        return GraphicsImagePixelFormat::BayerBG16;
-    case GoGdpPixelFormat::Rgb16:
-        return GraphicsImagePixelFormat::RGB48;
-    case GoGdpPixelFormat::Bgr16:
-        return GraphicsImagePixelFormat::BGR48;
-    case GoGdpPixelFormat::Rgba16:
-        return GraphicsImagePixelFormat::RGBA64;
-    case GoGdpPixelFormat::Bgra16:
-        return GraphicsImagePixelFormat::BGRA64;
-    case GoGdpPixelFormat::BGR_8BPC:
-        return GraphicsImagePixelFormat::BGR24;
-    case GoGdpPixelFormat::Rgb8:
-        return GraphicsImagePixelFormat::RGB24;
-    case GoGdpPixelFormat::Bgr8:
-        return GraphicsImagePixelFormat::BGR24;
-    case GoGdpPixelFormat::Rgba8:
-        return GraphicsImagePixelFormat::RGBA32;
-    case GoGdpPixelFormat::Bgra8:
-        return GraphicsImagePixelFormat::BGRA32;
-    case GoGdpPixelFormat::YCbCr422_8:
-        return GraphicsImagePixelFormat::YCbCr422_8;
-    case GoGdpPixelFormat::YCbCr422_8_CbYCrY:
-        return GraphicsImagePixelFormat::YCbCr422_8_CbYCrY;
-    case GoGdpPixelFormat::CFA_8BPP:
-        switch (colorFilter)
-        {
-        case 1: return GraphicsImagePixelFormat::BayerBG8;
-        case 2: return GraphicsImagePixelFormat::BayerGB8;
-        case 3: return GraphicsImagePixelFormat::BayerRG8;
-        case 4: return GraphicsImagePixelFormat::BayerGR8;
-        default: return GraphicsImagePixelFormat::Unknown;
-        }
-    default:
-        return GraphicsImagePixelFormat::Unknown;
-    }
 }
 
 /** The bundled GoGdpPixelFormat.h declares these numeric PFNC/GEV formats.
@@ -518,139 +396,47 @@ void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& messag
     }
 }
 
-[[nodiscard]] GraphicsSampleComponentLayout originalImageLayout(
-    const GoPxLSdk::GoGdpImage& image, const SourceBytes& bytes)
-{
-    GraphicsSampleComponentLayout source;
-    source.format = reportedImageFormat(image.PixelFormat());
-    source.standardLayoutFormat = legacyStandardImageLayout(image.PixelFormat(), image.ColorFilter());
-    source.source.containerId = image.DataSetId();
-    source.source.componentId = image.GdpId();
-    source.source.componentType = static_cast<std::uint64_t>(image.Type());
-    auto physical = originalArrayPart(bytes, false, gdpImageByteOrder(image));
-    physical.source.reportedWidth = image.Width();
-    physical.source.reportedHeight = image.Height();
-    // Pixels() is an SDK raster, possibly containing several elements per
-    // logical pixel. Use the reported image extent only for complete rows.
-    if (image.Width() && image.Height() && bytes.backedRows() == image.Height()) {
-        physical.extent = GraphicsSampleExtent{image.Width(), image.Height()};
-        source.extent = physical.extent;
-    }
-    // Keep reported packed order unspecified unless the SDK contract establishes it.
-    physical.bitOrder = GraphicsSampleBitOrder::Unspecified;
-    source.parts.push_back(physical);
-    return source;
-}
-
-[[nodiscard]] std::uint8_t declaredMonoSourceBits(
-    const GoPxLSdk::GoGdpPixelFormat::FormatType format)
-{
-    using GoPxLSdk::GoGdpPixelFormat;
-    switch (format)
-    {
-    case GoGdpPixelFormat::Mono10: return 10U;
-    case GoGdpPixelFormat::Mono12: return 12U;
-    case GoGdpPixelFormat::Mono14: return 14U;
-    default: return 0U;
-    }
-}
-
-/** How the samples of a format lie in memory. The formats of 16-bit monochrome words are Mono16 with fewer bits. */
-[[nodiscard]] GraphicsImagePacking graphicsPacking(
-    const GoPxLSdk::GoGdpPixelFormat::FormatType format)
-{
-    using GoPxLSdk::GoGdpPixelFormat;
-    switch (format)
-    {
-    case GoGdpPixelFormat::BayerGR10:
-    case GoGdpPixelFormat::BayerRG10:
-    case GoGdpPixelFormat::BayerGB10:
-    case GoGdpPixelFormat::BayerBG10:
-    case GoGdpPixelFormat::BayerGR12:
-    case GoGdpPixelFormat::BayerRG12:
-    case GoGdpPixelFormat::BayerGB12:
-    case GoGdpPixelFormat::BayerBG12:
-        return GraphicsImagePacking::LowBits;
-    case GoGdpPixelFormat::Mono12Packed:
-    case GoGdpPixelFormat::BayerGR12Packed:
-    case GoGdpPixelFormat::BayerRG12Packed:
-    case GoGdpPixelFormat::BayerGB12Packed:
-    case GoGdpPixelFormat::BayerBG12Packed:
-        return GraphicsImagePacking::PackedPairs;
-    default:
-        return GraphicsImagePacking::Packed;
-    }
-}
-
 /** Most fitted parts of one kind (image-like or range) published from one dataset. */
 constexpr std::size_t kMaxParts = 8;
 
-/** Fitted image destination plus the borrowed SDK source it is copied from. */
-struct ImageLayout
+/** Original image part and the image resource that refers to it when its channels can be read. */
+struct ImagePlan
 {
-    int width = 0;
-    int height = 0;
-    int stride = 0;
-    std::size_t size = 0;
-    std::size_t minimumRowBytes = 0;
-    GraphicsImagePixelFormat pixelFormat = GraphicsImagePixelFormat::Unknown;
-    int bitsPerPixel = 0;
-    int sourceFormat = 0;
-    std::uint8_t declaredMonoSourceBits = 0;
-    GraphicsImagePacking packing = GraphicsImagePacking::Packed;
-    std::uint64_t frameSequence = 0;
-    const std::uint8_t* data = nullptr;
-    std::size_t dataBytes = 0;
-    std::size_t dataSize = 0;
-    std::size_t sourceRowBytes = 0;
-    std::size_t sourceRows = 0;
     std::uint32_t reportedWidth = 0;
     std::uint32_t reportedHeight = 0;
     std::uint64_t reportedFormat = 0;
-    bool rawOnly = false;
-    GraphicsSampleComponentLayout originalLayout;
-};
-
-using RangeReason = GocatorRangeRejection::Reason;
-
-/** Routes anomaly evidence to the fixed-capacity per-frame record. */
-struct AnomalySink
-{
-    GocatorFrameAnomalies* list = nullptr;
-    std::uint32_t partCount = 0;
-
-    void range(GocatorRangeRejection evidence) const noexcept
-    {
-        evidence.partCount = partCount;
-        if (list) list->add(evidence);
-    }
-
-    void image(const GocatorImageRejection& evidence) const noexcept
-    {
-        if (evidence.reason != GraphicsImageFailure::None && list) list->add(evidence);
-    }
+    std::uint64_t frameSequence = 0;
+    std::size_t reportedStride = 0;
+    std::size_t effectiveStride = 0;
+    std::size_t minimumRowBytes = 0;
+    std::size_t readableBytes = 0;
+    std::size_t requiredBytes = 0;
+    std::size_t arrayItemBytes = 0;
+    bool rawOnly = true;
+    GraphicsSampleComponentLayout layout;
+    GraphicsSamplePartSource partSource;
 };
 
 [[nodiscard]] GocatorImageRejection evidenceFromLayout(
-    const ImageLayout& layout, const GraphicsImageFailure reason) noexcept
+    const ImagePlan& plan, const ImageReason reason) noexcept
 {
     GocatorImageRejection evidence;
     evidence.reason = reason;
-    evidence.width = layout.reportedWidth;
-    evidence.height = layout.reportedHeight;
-    evidence.frameSequence = layout.frameSequence;
-    evidence.pixelFormat = layout.reportedFormat;
-    evidence.reportedStride = layout.sourceRowBytes;
-    evidence.effectiveStride = static_cast<std::uint64_t>(layout.stride);
-    evidence.minimumRowBytes = layout.minimumRowBytes;
-    evidence.readableBytes = layout.dataSize;
-    evidence.requiredBytes = layout.size;
+    evidence.width = plan.reportedWidth;
+    evidence.height = plan.reportedHeight;
+    evidence.frameSequence = plan.frameSequence;
+    evidence.pixelFormat = plan.reportedFormat;
+    evidence.reportedStride = plan.reportedStride;
+    evidence.effectiveStride = plan.effectiveStride;
+    evidence.minimumRowBytes = plan.minimumRowBytes;
+    evidence.readableBytes = plan.readableBytes;
+    evidence.requiredBytes = plan.requiredBytes;
     return evidence;
 }
 
 [[nodiscard]] GocatorImageRejection evidenceFromImage(
     const GoPxLSdk::GoGdpImage& image, const StampInfo& stamp,
-    const GraphicsImageFailure reason, const SourceBytes& source) noexcept
+    const ImageReason reason, const SourceBytes& source) noexcept
 {
     GocatorImageRejection evidence;
     evidence.reason = reason;
@@ -664,337 +450,164 @@ struct AnomalySink
     return evidence;
 }
 
-[[nodiscard]] std::size_t imageAlignment(const GraphicsImagePixelFormat format) noexcept
+/** The reported identity, physical part and native bytes of one GDP image. */
+[[nodiscard]] GraphicsSampleComponentLayout baseImageLayout(
+    const GoPxLSdk::GoGdpImage& image, const SourceBytes& source)
 {
-    const auto& info = graphicsImagePixelFormatInfo(format);
-    return info.componentBits >= 32U ? 4U : info.componentBits >= 16U ? 2U : 1U;
-}
-
-/** Retain the SDK byte view without inventing a displayable interpretation. */
-[[nodiscard]] std::optional<ImageLayout> rawBytesLayout(
-    const SourceBytes& source, const std::uint64_t frameSequence, const int sourceFormat) noexcept
-{
-    if (!source.valid()
-        || source.rowBytes > static_cast<std::size_t>((std::numeric_limits<int>::max)())
-        || source.rows > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
-    {
-        return std::nullopt;
-    }
-    ImageLayout layout;
-    layout.width = static_cast<int>(source.rowBytes);
-    layout.height = static_cast<int>(source.rows);
-    layout.stride = layout.width;
-    layout.size = source.rowBytes * source.rows;
-    layout.minimumRowBytes = source.rowBytes;
-    layout.pixelFormat = GraphicsImagePixelFormat::Unknown;
-    layout.rawOnly = true;
-    layout.sourceFormat = sourceFormat;
-    layout.frameSequence = frameSequence;
-    layout.data = source.data;
-    layout.dataBytes = source.bytes;
-    layout.dataSize = source.dataSize;
-    layout.sourceRowBytes = source.rowBytes;
-    layout.sourceRows = source.rows;
+    GraphicsSampleComponentLayout layout;
+    layout.format = reportedImageFormat(image.PixelFormat());
+    layout.standardLayoutFormat = legacyStandardImageLayout(image.PixelFormat(), image.ColorFilter());
+    layout.source.containerId = image.DataSetId();
+    layout.source.componentId = image.GdpId();
+    layout.source.componentType = static_cast<std::uint64_t>(image.Type());
+    auto physical = originalArrayPart(source, false, gdpImageByteOrder(image));
+    physical.source.reportedWidth = image.Width();
+    physical.source.reportedHeight = image.Height();
+    // Keep reported packed order unspecified unless the SDK contract establishes it.
+    physical.bitOrder = GraphicsSampleBitOrder::Unspecified;
+    layout.parts.push_back(physical);
     return layout;
 }
 
 /**
- * Fits one GDP image into a valid GraphicsEngine layout. Wrong data never drops the part: an unknown
- * format or unrepresentable layout remains an original source, a short or narrow buffer is
- * planned at its declared size and zero-filled, and every anomaly is reported to the sink. Only a
- * part with no bytes at all yields no layout.
+ * Describes one GDP image and fits its image resource. The delivered bytes stay as
+ * they are; a format that cannot be read keeps its original component without an image.
  */
-[[nodiscard]] std::optional<ImageLayout> fitImage(
+[[nodiscard]] std::optional<ImagePlan> fitImage(
     const GoPxLSdk::GoGdpImage& image, const StampInfo& stamp, const AnomalySink& sink)
 {
     const SourceBytes source = sourceOf2D(image.Pixels());
-    auto original = source.valid() ? originalImageLayout(image, source) : GraphicsSampleComponentLayout{};
-    const bool exactOriginalAlias = original.extent
-        && graphicsSourceCanAliasImage(original, 0U, source.bytes);
     const std::uint64_t sequence = stamp.valid ? stamp.frameIndex : image.DataSetId();
-    GraphicsImageFailure reasons[8]{};
+    ImageReason reasons[8]{};
     std::size_t reasonCount = 0;
-    const auto note = [&](const GraphicsImageFailure reason) {
+    const auto note = [&](const ImageReason reason) {
         if (reasonCount < 8U) reasons[reasonCount++] = reason;
     };
-    const auto finish = [&](std::optional<ImageLayout> layout) -> std::optional<ImageLayout> {
-        if (layout) {
-            layout->reportedWidth = image.Width();
-            layout->reportedHeight = image.Height();
-            layout->reportedFormat = static_cast<std::uint64_t>(image.PixelFormat());
-            layout->originalLayout = std::move(original);
-        }
+    const auto finish = [&](std::optional<ImagePlan> plan) -> std::optional<ImagePlan> {
         for (std::size_t index = 0; index < reasonCount; ++index) {
-            sink.image(layout ? evidenceFromLayout(*layout, reasons[index])
-                              : evidenceFromImage(image, stamp, reasons[index], source));
+            sink.image(plan ? evidenceFromLayout(*plan, reasons[index])
+                            : evidenceFromImage(image, stamp, reasons[index], source));
         }
-        return layout;
-    };
-    const auto rawFallback = [&]() -> std::optional<ImageLayout> {
-        auto layout = rawBytesLayout(source, sequence, static_cast<int>(image.PixelFormat()));
-        if (!layout) note(GraphicsImageFailure::ExtentOverflow);
-        return finish(std::move(layout));
+        return plan;
     };
 
     const auto width = positiveInt(image.Width());
     const auto height = positiveInt(image.Height());
-    if (!width || !height) note(GraphicsImageFailure::InvalidDimensions);
+    GraphicsSampleComponentLayout sourceLayout;
+    if (source.valid()) sourceLayout = baseImageLayout(image, source);
+
+    const auto rawPlan = [&]() -> std::optional<ImagePlan> {
+        const std::size_t intMax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+        if (!source.valid() || source.rowBytes > intMax || source.rows > intMax) {
+            note(ImageReason::ExtentOverflow);
+            return finish(std::nullopt);
+        }
+        ImagePlan plan;
+        plan.reportedWidth = image.Width();
+        plan.reportedHeight = image.Height();
+        plan.reportedFormat = static_cast<std::uint64_t>(image.PixelFormat());
+        plan.frameSequence = sequence;
+        plan.reportedStride = source.rowBytes;
+        plan.effectiveStride = source.rowBytes;
+        plan.minimumRowBytes = source.rowBytes;
+        plan.readableBytes = source.dataSize;
+        plan.requiredBytes = source.rowBytes * source.rows;
+        plan.arrayItemBytes = source.itemSize;
+        plan.rawOnly = true;
+        plan.layout = std::move(sourceLayout);
+        plan.partSource = {source.data, source.bytes};
+        return finish(std::move(plan));
+    };
+
+    if (!width || !height) note(ImageReason::InvalidDimensions);
     if (!source.valid()) {
         note(source.failure);
         return finish(std::nullopt);
     }
-    if (!width || !height) return rawFallback();
+    if (!width || !height) return rawPlan();
 
-    const auto pixelFormat = graphicsPixelFormat(image.PixelFormat(), image.ColorFilter());
-    const auto packing = graphicsPacking(image.PixelFormat());
-    if (pixelFormat == GraphicsImagePixelFormat::Unknown) {
-        if (!exactOriginalAlias) note(GraphicsImageFailure::UnsupportedFormat);
-        return rawFallback();
+    // An incomplete payload keeps its declared grid; samples beyond the readable bytes are invalid.
+    auto& physical = sourceLayout.parts.front();
+    physical.extent = GraphicsSampleExtent{static_cast<std::uint64_t>(*width),
+        static_cast<std::uint64_t>(*height)};
+    physical.kind = GraphicsSampleStorageKind::Raster;
+    physical.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::LinePadded,
+        static_cast<std::uint64_t>(source.rowBytes) * 8U};
+    sourceLayout.extent = physical.extent;
+
+    const GraphicsChannelLayout channels = graphicsChannelLayout(sourceLayout);
+    if (channels.channels.empty()) {
+        note(ImageReason::UnsupportedFormat);
+        return rawPlan();
     }
+
     const double pixelBytes = GoPxLSdk::GoGdpPixelFormat::PixelBytes(image.PixelFormat());
     const double declaredPixelBytes = std::ceil(pixelBytes);
     const bool pixelBytesUsable = std::isfinite(pixelBytes) && pixelBytes > 0.0
         && declaredPixelBytes <= static_cast<double>((std::numeric_limits<k32u>::max)());
     if (!pixelBytesUsable || image.PixelSize() != static_cast<k32u>(declaredPixelBytes))
-        note(GraphicsImageFailure::InvalidStride);
+        note(ImageReason::InvalidStride);
 
-    std::size_t minimumRowBytes = GraphicsImageValidation::minimumRowBytes(pixelFormat, packing, *width);
+    std::size_t minimumRowBytes = 0;
     if (pixelBytesUsable) {
         const double sdkRowBytesExact = static_cast<double>(*width) * pixelBytes;
         if (!std::isfinite(sdkRowBytesExact)
             || sdkRowBytesExact > static_cast<double>((std::numeric_limits<std::size_t>::max)())) {
-            note(GraphicsImageFailure::ExtentOverflow);
-            return rawFallback();
+            note(ImageReason::ExtentOverflow);
+            return rawPlan();
         }
-        minimumRowBytes = (std::max)(minimumRowBytes,
-            static_cast<std::size_t>(std::ceil(sdkRowBytesExact)));
+        minimumRowBytes = static_cast<std::size_t>(std::ceil(sdkRowBytesExact));
     }
     if (minimumRowBytes == 0U) {
-        note(GraphicsImageFailure::ExtentOverflow);
-        return rawFallback();
+        note(ImageReason::ExtentOverflow);
+        return rawPlan();
     }
-    if (source.rowBytes < minimumRowBytes) note(GraphicsImageFailure::StrideBelowMinimum);
+
+    const bool shortStride = source.rowBytes < minimumRowBytes;
+    if (shortStride) note(ImageReason::StrideBelowMinimum);
     const std::size_t stride = (std::max)(source.rowBytes, minimumRowBytes);
-    if (stride > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
-        note(GraphicsImageFailure::InvalidStride);
-        return rawFallback();
+    if (*height > (std::numeric_limits<std::size_t>::max)() / stride) {
+        note(ImageReason::ExtentOverflow);
+        return rawPlan();
     }
-    if (static_cast<std::size_t>(*height) > (std::numeric_limits<std::size_t>::max)() / stride) {
-        note(GraphicsImageFailure::ExtentOverflow);
-        return rawFallback();
+    if (source.backedRows() < static_cast<std::size_t>(*height))
+        note(ImageReason::TruncatedBytes);
+    bool oddWidth = false;
+    for (const auto& channel : channels.channels)
+        if (channel.columnsPerSample > 1U
+            && static_cast<std::uint64_t>(*width) % channel.columnsPerSample != 0U)
+            oddWidth = true;
+    if (oddWidth) {
+        note(ImageReason::OddWidth);
+        return rawPlan();
     }
-    const std::size_t destinationBytes = stride * static_cast<std::size_t>(*height);
-    if (source.backedRows() < static_cast<std::size_t>(*height)) note(GraphicsImageFailure::TruncatedBytes);
-    const auto layoutFailure = GraphicsImageValidation::layoutFailure(
-        pixelFormat, packing, *width, *height, static_cast<int>(stride), destinationBytes);
-    if (layoutFailure != GraphicsImageFailure::None) {
-        note(layoutFailure);
-        return rawFallback();
-    }
+    if (channels.problem != nullptr && !shortStride)
+        note(ImageReason::UnsupportedFormat);
 
-    ImageLayout layout;
-    layout.width = *width;
-    layout.height = *height;
-    layout.stride = static_cast<int>(stride);
-    layout.size = destinationBytes;
-    layout.minimumRowBytes = minimumRowBytes;
-    layout.pixelFormat = pixelFormat;
-    layout.bitsPerPixel = GraphicsImageValidation::storedBitsPerPixel(pixelFormat, packing);
-    layout.sourceFormat = static_cast<int>(image.PixelFormat());
-    layout.declaredMonoSourceBits = declaredMonoSourceBits(image.PixelFormat());
-    layout.packing = packing;
-    layout.frameSequence = sequence;
-    layout.data = source.data;
-    layout.dataBytes = source.bytes;
-    layout.dataSize = source.dataSize;
-    layout.sourceRowBytes = source.rowBytes;
-    layout.sourceRows = source.rows;
-    return finish(std::move(layout));
+    ImagePlan plan;
+    plan.reportedWidth = image.Width();
+    plan.reportedHeight = image.Height();
+    plan.reportedFormat = static_cast<std::uint64_t>(image.PixelFormat());
+    plan.frameSequence = sequence;
+    plan.reportedStride = source.rowBytes;
+    plan.effectiveStride = stride;
+    plan.minimumRowBytes = minimumRowBytes;
+    plan.readableBytes = source.dataSize;
+    plan.requiredBytes = stride * static_cast<std::size_t>(*height);
+    plan.arrayItemBytes = source.itemSize;
+    plan.rawOnly = channels.problem != nullptr;
+    plan.layout = std::move(sourceLayout);
+    plan.partSource = {source.data, source.bytes};
+    return finish(std::move(plan));
 }
 
-/** Copies the existing source bytes row by row into the fitted stride and zero-fills the rest. */
-void fillImageBytes(const ImageLayout& layout, std::uint8_t* const destination) noexcept
-{
-    const std::size_t stride = static_cast<std::size_t>(layout.stride);
-    if (layout.sourceRowBytes == stride) {
-        const std::size_t copied = (std::min)(layout.dataBytes, layout.size);
-        std::memcpy(destination, layout.data, copied);
-        if (copied < layout.size) std::memset(destination + copied, 0, layout.size - copied);
-        return;
-    }
-    const std::size_t rows = static_cast<std::size_t>(layout.height);
-    for (std::size_t row = 0; row < rows; ++row) {
-        std::uint8_t* const out = destination + row * stride;
-        const std::size_t sourceOffset = row * layout.sourceRowBytes;
-        std::size_t copied = 0U;
-        if (row < layout.sourceRows && sourceOffset < layout.dataBytes) {
-            copied = (std::min)((std::min)(layout.sourceRowBytes, stride), layout.dataBytes - sourceOffset);
-            std::memcpy(out, layout.data + sourceOffset, copied);
-        }
-        if (copied < stride) std::memset(out + copied, 0, stride - copied);
-    }
-}
-
-/**
- * Appends @p bytes at @p alignment, a power of two, to the block that @p cursor measures and returns
- * their offset. Nothing changes when the sum overflows, which only a wrong declared size can cause.
- */
-[[nodiscard]] std::optional<std::size_t> appendAligned(std::size_t& cursor, const std::size_t bytes,
-                                                       const std::size_t alignment) noexcept
-{
-    constexpr std::size_t maximum = (std::numeric_limits<std::size_t>::max)();
-    const std::size_t padding = (alignment - cursor % alignment) % alignment;
-    if (padding > maximum - cursor || bytes > maximum - cursor - padding) return std::nullopt;
-    const std::size_t offset = cursor + padding;
-    cursor = offset + bytes;
-    return offset;
-}
-
-/** Fitted range conversion: metadata, channels, and borrowed SDK sample pointers. */
-struct RangeConversion
+/** Borrowed SDK views and calibration of one range message. */
+using RangeReason = GocatorRangeRejection::Reason;
+struct RangeInput
 {
     enum class Codec { UniformSurface, SurfacePointCloud, UniformProfile, ProfilePointCloud };
 
     Codec codec = Codec::UniformSurface;
-    GraphicsRangeChannel channels = GraphicsRangeChannel::None;
-    RangeFrame fields;
-    int width = 0;
-    int height = 0;
-    const std::int16_t* samples = nullptr;
-    std::size_t sourceRows = 0;
-    std::size_t sourceColumns = 0;
-    const std::uint8_t* intensityData = nullptr;
-    std::size_t intensityItemSize = 0;
-    std::size_t intensityRows = 0;
-    std::size_t intensityColumns = 0;
-    kPoint3d64f resolution{};
-    kPoint3d64f offset{};
-};
-
-[[nodiscard]] constexpr std::size_t samplesPerPoint(const RangeConversion::Codec codec) noexcept
-{
-    switch (codec) {
-    case RangeConversion::Codec::UniformSurface: return 1U;
-    case RangeConversion::Codec::SurfacePointCloud: return 3U;
-    case RangeConversion::Codec::UniformProfile: return 1U;
-    case RangeConversion::Codec::ProfilePointCloud: return 2U;
-    }
-    return 1U;
-}
-
-void convertIntensity(const std::uint8_t* const source, const std::size_t itemSize,
-                      const std::size_t count, float* const values)
-{
-    if (itemSize == sizeof(k8u))
-    {
-        GRAPHICSENGINE_OMP_PARALLEL_FOR
-        for (std::ptrdiff_t index = 0; index < static_cast<std::ptrdiff_t>(count); ++index)
-        {
-            values[static_cast<std::size_t>(index)] = static_cast<float>(source[index]);
-        }
-        return;
-    }
-
-    const auto* src = reinterpret_cast<const k16u*>(source);
-    GRAPHICSENGINE_OMP_PARALLEL_FOR
-    for (std::ptrdiff_t index = 0; index < static_cast<std::ptrdiff_t>(count); ++index)
-    {
-        values[static_cast<std::size_t>(index)] = static_cast<float>(src[index]);
-    }
-}
-
-void fillIntensity(const RangeConversion& conversion, float* const values)
-{
-    const std::size_t width = static_cast<std::size_t>(conversion.width);
-    const std::size_t height = static_cast<std::size_t>(conversion.height);
-    const std::size_t itemSize = conversion.intensityItemSize;
-    if (conversion.intensityColumns == width && conversion.intensityRows >= height) {
-        convertIntensity(conversion.intensityData, itemSize, width * height, values);
-        return;
-    }
-    for (std::size_t row = 0; row < height; ++row) {
-        float* const out = values + row * width;
-        const std::size_t available = row < conversion.intensityRows
-            ? (std::min)(conversion.intensityColumns, width) : 0U;
-        if (available != 0U) {
-            convertIntensity(conversion.intensityData + row * conversion.intensityColumns * itemSize,
-                itemSize, available, out);
-        }
-        if (available < width) std::fill(out + available, out + width, 0.0F);
-    }
-}
-
-/** Destination sample pointers of one builder range; null where the channel was not declared. */
-struct RangeChannels {
-    float* x = nullptr;
-    float* y = nullptr;
-    float* z = nullptr;
-    float* intensity = nullptr;
-    std::uint8_t* validMask = nullptr;
-};
-
-void fillRangeSamples(const RangeConversion& conversion, const RangeChannels& channels)
-{
-    const std::size_t width = static_cast<std::size_t>(conversion.width);
-    const std::size_t height = static_cast<std::size_t>(conversion.height);
-    const std::size_t pointSamples = samplesPerPoint(conversion.codec);
-    float* const x = channels.x;
-    float* const y = channels.y;
-    float* const z = channels.z;
-    std::uint8_t* const mask = channels.validMask;
-
-    if (conversion.codec == RangeConversion::Codec::ProfilePointCloud && y != nullptr)
-        std::fill_n(y, width * height, 0.0F);
-
-    const auto convert = [&](const std::int16_t* const source, const std::size_t count,
-                             const std::size_t offset) {
-        std::uint8_t* const m = mask ? mask + offset : nullptr;
-        switch (conversion.codec) {
-        case RangeConversion::Codec::UniformSurface:
-        case RangeConversion::Codec::UniformProfile:
-            gocator_range::writeScalarZ(source, count, conversion.resolution.z, conversion.offset.z,
-                z + offset, m);
-            break;
-        case RangeConversion::Codec::SurfacePointCloud:
-            gocator_range::writeSurfacePoints(source, count,
-                conversion.resolution.x, conversion.resolution.y, conversion.resolution.z,
-                conversion.offset.x, conversion.offset.y, conversion.offset.z,
-                x + offset, y + offset, z + offset, m);
-            break;
-        case RangeConversion::Codec::ProfilePointCloud:
-            gocator_range::writeProfilePoints(source, count,
-                conversion.resolution.x, conversion.resolution.z,
-                conversion.offset.x, conversion.offset.z,
-                x + offset, z + offset, m);
-            break;
-        }
-    };
-
-    if (conversion.sourceColumns == width && conversion.sourceRows >= height) {
-        convert(conversion.samples, width * height, 0U);
-    } else {
-        for (std::size_t row = 0; row < height; ++row) {
-            const std::size_t offset = row * width;
-            const std::size_t available = row < conversion.sourceRows
-                ? (std::min)(conversion.sourceColumns, width) : 0U;
-            if (available != 0U)
-                convert(conversion.samples + row * conversion.sourceColumns * pointSamples, available, offset);
-            if (available < width) {
-                for (float* const channel : {x, y, z}) {
-                    if (channel) std::fill(channel + offset + available, channel + offset + width, 0.0F);
-                }
-                if (mask) std::fill(mask + offset + available, mask + offset + width, std::uint8_t{0});
-            }
-        }
-    }
-    if (channels.intensity != nullptr)
-        fillIntensity(conversion, channels.intensity);
-}
-
-/** Borrowed SDK views and calibration of one range message. */
-struct RangeInput
-{
-    RangeConversion::Codec codec = RangeConversion::Codec::UniformSurface;
     std::optional<int> declaredWidth;
     std::optional<int> declaredHeight;
     SourceBytes samples;
@@ -1007,64 +620,38 @@ struct RangeInput
     kPoint3d64f offset{};
 };
 
-/** Original range arrays and an optional calibrated representation. */
+/** Geometry and channel locations of a fitted range resource. */
+struct RangeGeometry
+{
+    int width = 0;
+    int height = 0;
+    bool hasX = false;
+    bool hasY = false;
+    bool computedY = false;
+    bool hasIntensity = false;
+    std::uint32_t xChannel = 0;
+    std::uint32_t yChannel = 0;
+    std::uint32_t zChannel = 0;
+    std::uint32_t intensityChannel = 0;
+    std::uint8_t intensityBits = 0;
+};
+
+/** Original range arrays and an optional fitted range geometry. */
 struct RangePartPlan
 {
-    std::optional<RangeConversion> range;
+    std::optional<RangeGeometry> range;
     RangeInput original;
 };
 
-[[nodiscard]] bool scanInvalid(const RangeConversion::Codec codec, const std::int16_t* const samples,
-                               const std::size_t count) noexcept
-{
-    switch (codec) {
-    case RangeConversion::Codec::UniformSurface:
-    case RangeConversion::Codec::UniformProfile:
-        return gocator_range::scalarHasInvalid(samples, count);
-    case RangeConversion::Codec::SurfacePointCloud:
-        return gocator_range::surfacePointsHaveInvalid(samples, count);
-    case RangeConversion::Codec::ProfilePointCloud:
-        return gocator_range::profilePointsHaveInvalid(samples, count);
-    }
-    return false;
-}
-
-/**
- * Sets how X and Y of a range are to be read. A point cloud carries them in its channels. A uniform
- * range is physical only when its message gives the distances; a single profile row needs X alone.
- * Scale and offset describe uniform X/Y only and stay at their defaults otherwise.
- */
-void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool explicitXY) noexcept
-{
-    const auto given = [](const double distance) { return std::isfinite(distance) && distance != 0.0; };
-    if (explicitXY)
-    {
-        frame.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
-    }
-    else if (given(input.resolution.x) && (input.profile || given(input.resolution.y)))
-    {
-        frame.xyCoordinateMode = RangeFrameXYCoordinateMode::UniformPhysical;
-        frame.xScale = input.resolution.x;
-        frame.yScale = input.profile ? 1.0 : input.resolution.y; // One row has no Y distance.
-        frame.xOffset = input.offset.x;
-        frame.yOffset = input.offset.y;
-    }
-    else
-    {
-        frame.xyCoordinateMode = RangeFrameXYCoordinateMode::PixelGrid;
-    }
-}
-
 [[nodiscard]] RangePartPlan planRange(
-    const RangeInput& input, const GoPxLSdk::GoGdpMsg& message, const StampInfo& stamp,
-    const AnomalySink& sink, const std::uint32_t partIndex)
+    const RangeInput& input, const AnomalySink& sink, const std::uint32_t partIndex)
 {
     RangePartPlan plan;
     plan.original = input;
     const auto note = [&](const RangeReason reason, const std::size_t width, const std::size_t height) {
         GocatorRangeRejection evidence;
         evidence.reason = reason;
-        evidence.part = partIndex;
+        evidence.part = static_cast<std::uint32_t>(partIndex);
         evidence.width = static_cast<std::uint32_t>(width);
         evidence.height = static_cast<std::uint32_t>(height);
         sink.range(evidence);
@@ -1084,8 +671,6 @@ void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool e
 
     const std::size_t columns = input.samples.columns;
     const std::size_t rows = input.samples.backedRows();
-    const std::size_t pointSamples = samplesPerPoint(input.codec);
-    const auto* const samples = reinterpret_cast<const std::int16_t*>(input.samples.data);
     const std::uint8_t intensityBits = input.intensity.valid()
         ? intensityBitsFromItemSize(input.intensity.itemSize) : 0U;
     const std::size_t intensityRows = input.intensity.backedRows();
@@ -1093,7 +678,6 @@ void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool e
 
     struct Fit
     {
-        GraphicsRangeChannel channels = GraphicsRangeChannel::None;
         std::size_t width = 0;
         std::size_t height = 0;
     };
@@ -1108,24 +692,7 @@ void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool e
             lastFailure = RangeReason::SizeLimitExceeded;
             return std::nullopt;
         }
-        bool invalid = rows < height || columns < width;
-        if (!invalid) {
-            if (columns == width && rows >= height) {
-                invalid = scanInvalid(input.codec, samples, width * height);
-            } else {
-                for (std::size_t row = 0; row < height && !invalid; ++row)
-                    invalid = scanInvalid(input.codec, samples + row * columns * pointSamples, width);
-            }
-        }
-        Fit fit;
-        fit.width = width;
-        fit.height = height;
-        if (input.codec == RangeConversion::Codec::SurfacePointCloud
-            || input.codec == RangeConversion::Codec::ProfilePointCloud)
-            fit.channels |= GraphicsRangeChannel::XY;
-        if (invalid) fit.channels |= GraphicsRangeChannel::ValidMask;
-        if (intensityBits != 0U) fit.channels |= GraphicsRangeChannel::Intensity;
-        return fit;
+        return Fit{width, height};
     };
 
     const std::size_t arrayHeight = input.profile ? 1U : rows;
@@ -1157,39 +724,42 @@ void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool e
         }
     }
 
-    RangeConversion conversion;
-    conversion.codec = input.codec;
-    conversion.channels = fit->channels;
-    conversion.width = static_cast<int>(fit->width);
-    conversion.height = static_cast<int>(fit->height);
-    conversion.samples = samples;
-    conversion.sourceRows = rows;
-    conversion.sourceColumns = columns;
-    conversion.intensityData = input.intensity.data;
-    conversion.intensityItemSize = input.intensity.itemSize;
-    conversion.intensityRows = intensityRows;
-    conversion.intensityColumns = intensityColumns;
-    conversion.resolution = input.resolution;
-    conversion.offset = input.offset;
-    applyCommonFrameFields(conversion.fields, conversion.width, conversion.height,
-        frameId(message, stamp));
-    applyXYCoordinates(conversion.fields, input,
-        hasGraphicsRangeChannel(conversion.channels, GraphicsRangeChannel::XY));
-    if (hasGraphicsRangeChannel(conversion.channels, GraphicsRangeChannel::Intensity))
-    {
-        conversion.fields.intensityBits = intensityBits;
-        conversion.fields.intensityField.bitsPerSample = intensityBits;
+    RangeGeometry geometry;
+    geometry.width = static_cast<int>(fit->width);
+    geometry.height = static_cast<int>(fit->height);
+    std::uint32_t nextChannel = 0U;
+    switch (input.codec) {
+    case RangeInput::Codec::UniformSurface:
+    case RangeInput::Codec::UniformProfile:
+        geometry.zChannel = nextChannel++;
+        break;
+    case RangeInput::Codec::SurfacePointCloud:
+        geometry.hasX = geometry.hasY = true;
+        geometry.xChannel = nextChannel++;
+        geometry.yChannel = nextChannel++;
+        geometry.zChannel = nextChannel++;
+        break;
+    case RangeInput::Codec::ProfilePointCloud:
+        geometry.hasX = true;
+        geometry.computedY = true;
+        geometry.xChannel = nextChannel++;
+        geometry.zChannel = nextChannel++;
+        break;
     }
-    plan.range = std::move(conversion);
+    if (intensityBits != 0U) {
+        geometry.hasIntensity = true;
+        geometry.intensityChannel = nextChannel++;
+        geometry.intensityBits = intensityBits;
+    }
+    plan.range = geometry;
     return plan;
 }
 
 [[nodiscard]] RangePartPlan planUniformSurface(
-    const GoPxLSdk::GoGdpSurfaceUniform& msg, const StampInfo& stamp,
-    const AnomalySink& sink, const std::uint32_t index)
+    const GoPxLSdk::GoGdpSurfaceUniform& msg, const AnomalySink& sink, const std::uint32_t index)
 {
     RangeInput input;
-    input.codec = RangeConversion::Codec::UniformSurface;
+    input.codec = RangeInput::Codec::UniformSurface;
     input.declaredWidth = positiveInt(msg.Width());
     input.declaredHeight = positiveInt(msg.Length());
     input.samples = sourceOf2D(msg.Ranges());
@@ -1198,15 +768,14 @@ void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool e
     input.intensity = sourceOf2D(msg.Intensities());
     input.resolution = msg.Resolution();
     input.offset = msg.Offset();
-    return planRange(input, msg, stamp, sink, index);
+    return planRange(input, sink, index);
 }
 
 [[nodiscard]] RangePartPlan planSurfacePointCloud(
-    const GoPxLSdk::GoGdpSurfacePointCloud& msg, const StampInfo& stamp,
-    const AnomalySink& sink, const std::uint32_t index)
+    const GoPxLSdk::GoGdpSurfacePointCloud& msg, const AnomalySink& sink, const std::uint32_t index)
 {
     RangeInput input;
-    input.codec = RangeConversion::Codec::SurfacePointCloud;
+    input.codec = RangeInput::Codec::SurfacePointCloud;
     input.declaredWidth = positiveInt(msg.Width());
     input.declaredHeight = positiveInt(msg.Length());
     input.samples = sourceOf2D(msg.Ranges());
@@ -1215,15 +784,14 @@ void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool e
     input.intensity = sourceOf2D(msg.Intensities());
     input.resolution = msg.Resolution();
     input.offset = msg.Offset();
-    return planRange(input, msg, stamp, sink, index);
+    return planRange(input, sink, index);
 }
 
 [[nodiscard]] RangePartPlan planUniformProfile(
-    const GoPxLSdk::GoGdpProfileUniform& msg, const StampInfo& stamp,
-    const AnomalySink& sink, const std::uint32_t index)
+    const GoPxLSdk::GoGdpProfileUniform& msg, const AnomalySink& sink, const std::uint32_t index)
 {
     RangeInput input;
-    input.codec = RangeConversion::Codec::UniformProfile;
+    input.codec = RangeInput::Codec::UniformProfile;
     input.declaredWidth = positiveInt(msg.Width());
     input.declaredHeight = 1;
     input.samples = sourceOf1D(msg.Ranges());
@@ -1232,15 +800,14 @@ void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool e
     input.intensity = sourceOf1D(msg.Intensities());
     input.resolution = msg.Resolution();
     input.offset = msg.Offset();
-    return planRange(input, msg, stamp, sink, index);
+    return planRange(input, sink, index);
 }
 
 [[nodiscard]] RangePartPlan planProfilePointCloud(
-    const GoPxLSdk::GoGdpProfilePointCloud& msg, const StampInfo& stamp,
-    const AnomalySink& sink, const std::uint32_t index)
+    const GoPxLSdk::GoGdpProfilePointCloud& msg, const AnomalySink& sink, const std::uint32_t index)
 {
     RangeInput input;
-    input.codec = RangeConversion::Codec::ProfilePointCloud;
+    input.codec = RangeInput::Codec::ProfilePointCloud;
     input.declaredWidth = positiveInt(msg.Width());
     input.declaredHeight = 1;
     input.samples = sourceOf1D(msg.Ranges());
@@ -1249,7 +816,68 @@ void applyXYCoordinates(RangeFrame& frame, const RangeInput& input, const bool e
     input.intensity = sourceOf1D(msg.Intensities());
     input.resolution = msg.Resolution();
     input.offset = msg.Offset();
-    return planRange(input, msg, stamp, sink, index);
+    return planRange(input, sink, index);
+}
+
+[[nodiscard]] GraphicsChannel coordinateChannel(
+    const GraphicsChannelRole role, const GraphicsSampleType type, const std::uint8_t bits,
+    const std::uint32_t part, const std::uint64_t firstBit, const std::uint64_t groupStepBits,
+    const std::int64_t rowStepBits, const std::uint8_t wordBits, const GraphicsSampleByteOrder order)
+{
+    GraphicsChannel channel;
+    channel.role = role;
+    channel.type = type;
+    channel.bits = bits;
+    GraphicsSamplePosition position;
+    position.part = part;
+    position.firstBit = firstBit;
+    position.groupStepBits = groupStepBits;
+    position.groupColumns = 1U;
+    position.rowStepBits = rowStepBits;
+    position.wordBits = wordBits;
+    position.byteOrder = order;
+    position.bitOrder = GraphicsSampleBitOrder::LeastSignificantFirst;
+    channel.position = position;
+    return channel;
+}
+
+/** Adds the declared coordinates and intensity of a supported range component. */
+void declareRangeChannels(GraphicsSampleComponentLayout& layout, const RangeInput& input,
+                          const RangeGeometry& geometry, const std::uint32_t rangePart,
+                          const std::optional<std::uint32_t> intensityPart)
+{
+    const std::int64_t rangeRowBits = static_cast<std::int64_t>(input.samples.rowBytes) * 8;
+    const GraphicsSampleByteOrder order = nativeArrayOrder();
+    const auto add = [&](const GraphicsChannelRole role, const std::uint32_t part,
+                         const std::uint64_t firstBit, const std::uint64_t groupStepBits,
+                         const std::int64_t rowStepBits, const std::uint8_t wordBits,
+                         const GraphicsSampleByteOrder byteOrder) {
+        layout.channels.push_back(coordinateChannel(role, GraphicsSampleType::Signed, 16U,
+            part, firstBit, groupStepBits, rowStepBits, wordBits, byteOrder));
+    };
+    switch (input.codec) {
+    case RangeInput::Codec::UniformSurface:
+    case RangeInput::Codec::UniformProfile:
+        add(GraphicsChannelRole::CoordinateC, rangePart, 0U, 16U, rangeRowBits, 16U, order);
+        break;
+    case RangeInput::Codec::SurfacePointCloud:
+        add(GraphicsChannelRole::CoordinateA, rangePart, 0U, 48U, rangeRowBits, 16U, order);
+        add(GraphicsChannelRole::CoordinateB, rangePart, 16U, 48U, rangeRowBits, 16U, order);
+        add(GraphicsChannelRole::CoordinateC, rangePart, 32U, 48U, rangeRowBits, 16U, order);
+        break;
+    case RangeInput::Codec::ProfilePointCloud:
+        add(GraphicsChannelRole::CoordinateA, rangePart, 0U, 32U, rangeRowBits, 16U, order);
+        add(GraphicsChannelRole::CoordinateC, rangePart, 16U, 32U, rangeRowBits, 16U, order);
+        break;
+    }
+    if (geometry.hasIntensity && intensityPart) {
+        const std::uint8_t bits = geometry.intensityBits;
+        GraphicsChannel channel = coordinateChannel(GraphicsChannelRole::Intensity,
+            GraphicsSampleType::Unsigned, bits, *intensityPart, 0U, bits,
+            static_cast<std::int64_t>(input.intensity.rowBytes) * 8, bits,
+            bits == 8U ? GraphicsSampleByteOrder::NotApplicable : nativeArrayOrder());
+        layout.channels.push_back(std::move(channel));
+    }
 }
 
 struct PartName
@@ -1289,21 +917,20 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         (std::min)(count, static_cast<decltype(count)>((std::numeric_limits<std::uint32_t>::max)())));
     const AnomalySink sink{anomalies, partCount};
 
-    // Pass 1: fit every part of the dataset. No part is dropped for a validation reason and one
+    // Pass 1: inspect every part of the dataset. No part is dropped for a validation reason and one
     // part never decides another; only a part without any bytes is absent.
     struct ImagePart
     {
-        ImageLayout layout;
+        ImagePlan layout;
         const GoPxLSdk::GoGdpMsg* message = nullptr;
         std::uint32_t index = 0;
-        std::string sourceId;
-        bool alias = false;
     };
     struct RangePart
     {
-        RangeConversion conversion;
+        RangePartPlan planned;
         const GoPxLSdk::GoGdpMsg* message = nullptr;
         std::uint32_t index = 0;
+        std::string sourceId;
     };
     std::array<std::optional<ImagePart>, kMaxParts> images;
     std::array<std::optional<RangePart>, kMaxParts> ranges;
@@ -1314,12 +941,11 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
     const GoPxLSdk::GoGdpMsg* firstOriginalRange = nullptr;
     auto firstOriginalRangeIndex = (std::numeric_limits<std::uint32_t>::max)();
 
-    const auto addImage = [&](std::optional<ImageLayout>&& layout, const GoPxLSdk::GoGdpMsg& message,
+    const auto addImage = [&](std::optional<ImagePlan>&& layout, const GoPxLSdk::GoGdpMsg& message,
                               const std::uint32_t index) {
         if (!layout) return;
         if (imageSlots == kMaxParts) {
-            GocatorImageRejection evidence = evidenceFromLayout(*layout, GraphicsImageFailure::ExtentOverflow);
-            sink.image(evidence);
+            sink.image(evidenceFromLayout(*layout, ImageReason::ExtentOverflow));
             return;
         }
         images[imageSlots++].emplace(ImagePart{std::move(*layout), &message, index});
@@ -1327,6 +953,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
     const auto addPlan = [&](RangePartPlan&& plan, const GoPxLSdk::GoGdpMsg& message,
                              const std::uint32_t index) {
         const auto& input = plan.original;
+        std::string sourceId;
         if ((input.samples.valid() || input.intensity.valid()) && originalRangeCount < kMaxParts) {
             GraphicsSampleComponentLayout layout;
             layout.format = GraphicsFormatIdentity{GraphicsFormatAuthority::Vendor,
@@ -1335,18 +962,43 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             layout.source.componentId = message.GdpId();
             layout.source.componentType = static_cast<std::uint64_t>(message.Type());
             std::vector<GraphicsSamplePartSource> inputs;
-            const auto appendPart = [&](const SourceBytes& bytes, const GraphicsSampleByteOrder order) {
-                if (!bytes.valid()) return;
+            std::optional<std::uint32_t> rangePart;
+            std::optional<std::uint32_t> intensityPart;
+            const auto appendPart = [&](const SourceBytes& bytes, const GraphicsSampleByteOrder order,
+                                        const bool isRange, const bool profile)
+                -> std::optional<std::uint32_t> {
+                if (!bytes.valid()) return std::nullopt;
+                const auto partIndex = static_cast<std::uint32_t>(inputs.size());
                 inputs.push_back({bytes.data, bytes.bytes});
-                auto physical = originalArrayPart(bytes, input.profile, order);
+                auto physical = originalArrayPart(bytes, profile, order);
                 if (input.declaredWidth) physical.source.reportedWidth = *input.declaredWidth;
                 if (input.declaredHeight) physical.source.reportedHeight = *input.declaredHeight;
-                layout.parts.push_back(physical);
+                if (isRange && plan.range) {
+                    physical.kind = profile ? GraphicsSampleStorageKind::Array
+                                            : GraphicsSampleStorageKind::Raster;
+                    if (profile) {
+                        physical.extent = GraphicsSampleExtent{
+                            static_cast<std::uint64_t>(plan.range->width), std::nullopt};
+                        physical.raster.reset();
+                    } else {
+                        physical.extent = GraphicsSampleExtent{
+                            static_cast<std::uint64_t>(plan.range->width),
+                            static_cast<std::uint64_t>(plan.range->height)};
+                        physical.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::LinePadded,
+                            static_cast<std::uint64_t>(bytes.rowBytes) * 8U};
+                    }
+                }
+                layout.parts.push_back(std::move(physical));
+                return partIndex;
             };
-            appendPart(input.samples, nativeArrayOrder());
-            appendPart(input.intensity, input.intensity.itemSize == 1U
-                ? GraphicsSampleByteOrder::NotApplicable : nativeArrayOrder());
-            const auto sourceId = "gdp-original-" + std::to_string(index);
+            rangePart = appendPart(input.samples, nativeArrayOrder(), true, input.profile);
+            intensityPart = appendPart(input.intensity,
+                input.intensity.itemSize == 1U ? GraphicsSampleByteOrder::NotApplicable : nativeArrayOrder(),
+                false, input.profile);
+            if (plan.range && rangePart) {
+                declareRangeChannels(layout, input, *plan.range, *rangePart, intensityPart);
+            }
+            sourceId = "gdp-original-" + std::to_string(index);
             auto original = builder.addSourceComponent(sourceId, layout, inputs, "GDP range source", "primary");
             applyCapture(original.capture(), message, stamp, sensor);
             auto& attributes = original.capture().attributes;
@@ -1382,7 +1034,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             sink.range(evidence);
             return;
         }
-        ranges[rangeSlots++].emplace(RangePart{std::move(*plan.range), &message, index});
+        ranges[rangeSlots++].emplace(RangePart{std::move(plan), &message, index, std::move(sourceId)});
     };
 
     for (std::size_t index = 0; index < count; ++index) {
@@ -1395,22 +1047,22 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         case GoPxLSdk::MessageType::UNIFORM_SURFACE:
             sawRange = true;
             addPlan(planUniformSurface(static_cast<const GoPxLSdk::GoGdpSurfaceUniform&>(message),
-                stamp, sink, partIndex), message, partIndex);
+                sink, partIndex), message, partIndex);
             break;
         case GoPxLSdk::MessageType::SURFACE_POINT_CLOUD:
             sawRange = true;
             addPlan(planSurfacePointCloud(static_cast<const GoPxLSdk::GoGdpSurfacePointCloud&>(message),
-                stamp, sink, partIndex), message, partIndex);
+                sink, partIndex), message, partIndex);
             break;
         case GoPxLSdk::MessageType::UNIFORM_PROFILE:
             sawRange = true;
             addPlan(planUniformProfile(static_cast<const GoPxLSdk::GoGdpProfileUniform&>(message),
-                stamp, sink, partIndex), message, partIndex);
+                sink, partIndex), message, partIndex);
             break;
         case GoPxLSdk::MessageType::PROFILE_POINT_CLOUD:
             sawRange = true;
             addPlan(planProfilePointCloud(static_cast<const GoPxLSdk::GoGdpProfilePointCloud&>(message),
-                stamp, sink, partIndex), message, partIndex);
+                sink, partIndex), message, partIndex);
             break;
         default:
             break;
@@ -1423,32 +1075,30 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
     }
     if (imageSlots == 0U && originalRangeCount == 0U) return {};
 
-    // The image sample array belongs to the GDP source. Only an exact standard
-    // raster may expose a typed view of that same physical allocation.
+    // The image sample array belongs to the GDP source. Each readable image
+    // refers to the same original component without copying its samples.
+    std::size_t typedImageCount = 0U;
     for (auto& part : images) {
-        if (!part || part->message->Type() != GoPxLSdk::MessageType::IMAGE) continue;
+        if (!part) continue;
         const auto& image = static_cast<const GoPxLSdk::GoGdpImage&>(*part->message);
-        const auto bytes = sourceOf2D(image.Pixels());
-        if (!bytes.valid()) continue;
-        const auto& source = part->layout.originalLayout;
-        const auto code = static_cast<std::uint32_t>(image.PixelFormat());
-        part->sourceId = "gdp-original-" + std::to_string(part->index);
-        part->alias = source.extent
-            && graphicsSourceCanAliasImage(source, 0U, bytes.bytes)
-            && (part->layout.rawOnly
-                || (source.extent->width == static_cast<std::uint64_t>(part->layout.width)
-                    && source.extent->height == static_cast<std::uint64_t>(part->layout.height)
-                    && bytes.rowBytes == static_cast<std::size_t>(part->layout.stride)));
-        auto original = builder.addSourceComponent(part->sourceId, source,
-            {{bytes.data, bytes.bytes}}, "GDP image source", "primary");
+        const auto sourceId = "gdp-original-" + std::to_string(part->index);
+        auto& layout = part->layout;
+        std::vector<GraphicsSamplePartSource> parts{layout.partSource};
+        auto original = builder.addSourceComponent(sourceId, layout.layout, parts,
+            "GDP image source", "primary");
         applyCapture(original.capture(), image, stamp, sensor);
         auto& attributes = original.capture().attributes;
         attributes.setText("gocator.dataSourceId", image.DataSourceId());
         attributes.setText("gocator.stampSourceId", image.StampSourceId());
-        attributes.setInteger("gocator.pixelFormat", code);
+        attributes.setInteger("gocator.pixelFormat", static_cast<std::uint64_t>(image.PixelFormat()));
         attributes.setInteger("gocator.colorFilter", image.ColorFilter());
         attributes.setInteger("gocator.pixelSize", image.PixelSize());
-        attributes.setInteger("gocator.arrayItemBytes", bytes.itemSize);
+        attributes.setInteger("gocator.arrayItemBytes", layout.arrayItemBytes);
+        if (layout.rawOnly) continue;
+        const PartName name = partName(true, typedImageCount++);
+        auto imageResource = builder.addImage(name.id, original, name.display, "primary");
+        imageResource.descriptor().registration = GraphicsImageRegistration::Unregistered;
+        applyCapture(imageResource.capture(), *part->message, stamp, sensor);
     }
 
     const auto firstImagePart = [&]() -> const ImagePart* {
@@ -1463,17 +1113,17 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
     Conversion conversion;
     conversion.hasParts = true;
     // Keep the planned primary evidence until publish() actually succeeds or fails.
-    // Alias-only frames obtain their allocation in publish(), not during fillFrame().
     if (const auto* range = firstRangePart()) {
         GocatorRangeRejection evidence;
         evidence.reason = RangeReason::StorageRefused;
-        evidence.width = static_cast<std::uint32_t>(range->conversion.width);
-        evidence.height = static_cast<std::uint32_t>(range->conversion.height);
+        const auto& geometry = *range->planned.range;
+        evidence.width = static_cast<std::uint32_t>(geometry.width);
+        evidence.height = static_cast<std::uint32_t>(geometry.height);
         evidence.part = range->index;
         evidence.partCount = partCount;
         conversion.storageRange = evidence;
     } else if (const auto* image = firstImagePart()) {
-        conversion.storageImage = evidenceFromLayout(image->layout, GraphicsImageFailure::StorageRefused);
+        conversion.storageImage = evidenceFromLayout(image->layout, ImageReason::StorageRefused);
     } else if (firstOriginalRange) {
         GocatorRangeRejection evidence;
         evidence.reason = RangeReason::StorageRefused;
@@ -1487,89 +1137,98 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
     struct AddedRange {
         const RangePart* part = nullptr;
         GraphicsFrameBuilder::Range range;
+        std::optional<GraphicsFrameBuilder::Samples<float>> computedY;
     };
     std::array<std::optional<AddedRange>, kMaxParts> addedRanges;
     std::size_t addedRangeCount = 0;
     for (const auto& part : ranges) {
         if (!part) continue;
+        const RangeGeometry& geometry = *part->planned.range;
+        const RangeInput& input = part->planned.original;
         const PartName name = partName(false, addedRangeCount);
-        auto range = builder.addRange(name.id, part->conversion.width, part->conversion.height,
-                                      part->conversion.channels, name.display, "primary");
+        auto range = builder.addRange(name.id, geometry.width, geometry.height,
+                                      name.display, "primary");
         RangeFrame& fields = *range;
-        const RangeFrame& fitted = part->conversion.fields;
-        fields.lengthUnit = fitted.lengthUnit;
-        fields.xScale = fitted.xScale;
-        fields.yScale = fitted.yScale;
-        fields.zScale = fitted.zScale;
-        fields.xOffset = fitted.xOffset;
-        fields.yOffset = fitted.yOffset;
-        fields.zOffset = fitted.zOffset;
-        fields.xyCoordinateMode = fitted.xyCoordinateMode;
-        fields.rangeField = fitted.rangeField;
-        fields.intensityField = fitted.intensityField;
-        fields.intensityBits = fitted.intensityBits;
-        fields.sensorType = fitted.sensorType;
-        fields.frameId = fitted.frameId;
+        fields.lengthUnit = GraphicsLengthUnit::Millimeter;
+        fields.rangeField = {
+            "gocator.range",
+            "Range",
+            "mm",
+            MeasurementValueDomain::Calibrated,
+            MeasurementSampleKind::GridSample,
+            16U};
+        fields.intensityField = {
+            "gocator.intensity",
+            "Intensity",
+            "",
+            MeasurementValueDomain::Native,
+            MeasurementSampleKind::GridSample,
+            geometry.hasIntensity ? geometry.intensityBits : static_cast<std::uint8_t>(0U)};
+        fields.sensorType = "LMI Gocator";
+        fields.frameId = frameId(*part->message, stamp);
+
+        const auto setField = [&](GraphicsField& field, const std::uint32_t channel,
+                                  const double scale, const double offset, const bool invalid) {
+            field.samples = {part->sourceId, channel};
+            field.scale = scale;
+            field.offset = offset;
+            if (invalid) field.invalidValue = kNullSample;
+        };
+        setField(fields.z, geometry.zChannel, input.resolution.z, input.offset.z, true);
+        if (geometry.hasX)
+            setField(fields.x, geometry.xChannel, input.resolution.x, input.offset.x, true);
+        if (geometry.hasY)
+            setField(fields.y, geometry.yChannel, input.resolution.y, input.offset.y, true);
+        if (geometry.hasIntensity) {
+            fields.intensity.samples = {part->sourceId, geometry.intensityChannel};
+            fields.intensity.scale = 1.0;
+            fields.intensity.offset = 0.0;
+        }
+        const auto given = [](const double distance) {
+            return std::isfinite(distance) && distance != 0.0;
+        };
+        if (geometry.hasX || geometry.computedY) {
+            fields.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
+        } else if (given(input.resolution.x)
+                   && (input.profile || given(input.resolution.y))) {
+            fields.xyCoordinateMode = RangeFrameXYCoordinateMode::UniformPhysical;
+            fields.xScale = input.resolution.x;
+            fields.yScale = input.profile ? 1.0 : input.resolution.y;
+            fields.xOffset = input.offset.x;
+            fields.yOffset = input.offset.y;
+        } else {
+            fields.xyCoordinateMode = RangeFrameXYCoordinateMode::PixelGrid;
+            fields.xScale = 1.0;
+            fields.yScale = 1.0;
+            fields.xOffset = 0.0;
+            fields.yOffset = 0.0;
+        }
+        std::optional<GraphicsFrameBuilder::Samples<float>> computedY;
+        if (geometry.computedY) {
+            computedY.emplace(range.addY<float>());
+            fields.y.scale = 1.0;
+            fields.y.offset = 0.0;
+        }
         applyCapture(range.capture(), *part->message, stamp, sensor);
-        range.descriptor().derivedFromSources.push_back(
-            {"gdp-original-" + std::to_string(part->index), std::nullopt});
-        addedRanges[addedRangeCount++].emplace(AddedRange{&*part, range});
+        if (geometry.computedY) {
+            range.descriptor().derivedFromSources.push_back({part->sourceId, std::nullopt});
+        }
+        addedRanges[addedRangeCount++].emplace(
+            AddedRange{&*part, range, std::move(computedY)});
     }
 
-    // All image resources are declared before the first writable sample access.
-    // Exact source views alias; fitted images retain existing values and explicit
-    // ancestry. Raw-only GDP components have no fabricated Mono8 presentation.
-    struct AddedImage {
-        const ImagePart* part;
-        GraphicsFrameBuilder::Image image;
-    };
-    std::vector<AddedImage> addedImages;
-    std::size_t typedImageCount = 0U;
-    std::size_t plannedImageBytes = 0U;
-    for (const auto& part : images) {
-        if (!part) continue;
-        const auto& layout = part->layout;
-        if (layout.rawOnly && !part->alias && !part->sourceId.empty()) continue;
-        if (!part->alias && !appendAligned(plannedImageBytes, layout.size, imageAlignment(layout.pixelFormat))) {
-            sink.image(evidenceFromLayout(layout, GraphicsImageFailure::ExtentOverflow));
-            continue;
-        }
-        const auto name = partName(true, typedImageCount++);
-        auto image = part->alias
-            ? builder.addSourceImageView(name.id, part->sourceId, 0U, name.display, "primary")
-            : builder.addImage(name.id, layout.width, layout.height, layout.pixelFormat,
-                name.display, "primary", layout.stride, layout.packing);
-        image->sourceFormat = layout.sourceFormat;
-        image->frameSequence = layout.frameSequence;
-        image->declaredMonoSourceBits = layout.declaredMonoSourceBits;
-        image.descriptor().registration = GraphicsImageRegistration::Unregistered;
-        applyCapture(image.capture(), *part->message, stamp, sensor);
-        if (!part->alias) {
-            if (!part->sourceId.empty()) image.descriptor().derivedFromSources.push_back({part->sourceId, 0U});
-            addedImages.push_back({&*part, image});
-        }
-    }
-    for (auto& added : addedImages) {
-        auto* destination = added.image.data();
-        if (!destination) { if (!conversion.storageFailed) noteStorageRefused(); continue; }
-        fillImageBytes(added.part->layout, destination);
-    }
-
-    // Fill the range samples. Null samples mean the builder refused the memory; the publish
-    // result carries that error to the caller.
+    // Fill the computed Y values. Null samples mean the builder refused the memory; the
+    // publish result carries that error to the caller.
     for (auto& added : addedRanges) {
-        if (!added) continue;
-        RangeChannels channels;
-        channels.x = added->range.x();
-        channels.y = added->range.y();
-        channels.z = added->range.z();
-        channels.intensity = added->range.intensity();
-        channels.validMask = added->range.validMask();
-        if (channels.z == nullptr) {
+        if (!added || !added->computedY) continue;
+        auto* const y = added->computedY->data();
+        if (y == nullptr) {
             if (!conversion.storageFailed) noteStorageRefused();
             continue;
         }
-        fillRangeSamples(added->part->conversion, channels);
+        const std::size_t width = static_cast<std::size_t>(added->part->planned.range->width);
+        const std::size_t height = static_cast<std::size_t>(added->part->planned.range->height);
+        std::fill_n(y, width * height, 0.0F);
     }
 
     const GoPxLSdk::GoGdpMsg& primaryMsg = firstRangePart() ? *firstRangePart()->message
@@ -1591,7 +1250,6 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
     }
     return conversion;
 }
-
 
 void GocatorDataSetGraphicsFrameAdapter::finishFrame(
     const Conversion& conversion, const GraphicsFrame* published,
