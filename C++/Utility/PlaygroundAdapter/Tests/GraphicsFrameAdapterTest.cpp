@@ -4,7 +4,6 @@
 #endif
 
 #include "GocatorDataSetGraphicsFrameAdapter.h"
-#include "GocatorRangeConversion.h"
 #include "Internal/GocatorSdkRuntime.h"
 
 #include <GraphicsEngine/GraphicsFrame.h>
@@ -22,12 +21,14 @@
 
 #include <atomic>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -41,6 +42,10 @@ using graphics_frame_detail::GraphicsAllocationSlice;
 using graphics_frame_detail::GraphicsAllocationState;
 using graphics_frame_detail::GraphicsFrameAllocator;
 using graphics_frame_detail::GraphicsFrameContext;
+
+using RangeReason = GocatorRangeRejection::Reason;
+using ImageReason = GocatorImageRejection::Reason;
+constexpr std::int16_t kNullSample = (std::numeric_limits<std::int16_t>::min)();
 
 static_assert(std::is_const_v<std::remove_reference_t<decltype(std::declval<const GraphicsFrame&>().images().front())>>);
 static_assert(std::is_const_v<std::remove_reference_t<decltype(*std::declval<GraphicsSpan<std::uint8_t>>().data())>>);
@@ -514,29 +519,55 @@ public:
 
 namespace {
 
-void expectArray(const GraphicsSpan<float>& values,
-                 const std::vector<float>& expected,
-                 const char* what)
+using Expected = std::vector<std::optional<double>>;
+
+void expectStored(const GraphicsFrame& frame, const GraphicsChannelRef& channel,
+                  const int width, const int height, const Expected& expected, const char* what)
 {
-    assert(values.size() == expected.size());
-    for (std::size_t index = 0; index < expected.size(); ++index)
-    {
-        if (values[index] != expected[index])
-        {
-            std::fprintf(stderr, "%s[%zu] = %f, expected %f\n", what, index,
-                static_cast<double>(values[index]), static_cast<double>(expected[index]));
-            assert(false);
+    const auto reader = frame.read(channel);
+    if (!reader) {
+        std::fprintf(stderr, "%s: cannot read channel: %s\n", what, reader.problem() ? reader.problem() : "unknown");
+        assert(false);
+    }
+    assert(reader.width() == width && reader.height() == height);
+    assert(expected.size() == static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+    for (int row = 0; row < height; ++row) {
+        for (int column = 0; column < width; ++column) {
+            const auto actual = reader.value(column, row);
+            const auto& want = expected[static_cast<std::size_t>(row * width + column)];
+            if (actual.has_value() != want.has_value()
+                || (actual && *actual != *want)) {
+                std::fprintf(stderr, "%s[%d,%d]: stored %s, expected %s\n", what, column, row,
+                    actual ? std::to_string(*actual).c_str() : "missing",
+                    want ? std::to_string(*want).c_str() : "missing");
+                assert(false);
+            }
         }
     }
 }
 
-void expectMask(const GraphicsSpan<std::uint8_t>& values,
-                const std::vector<std::uint8_t>& expected)
+void expectPhysical(const GraphicsFrame& frame, const GraphicsField& field,
+                    const int width, const int height, const Expected& expected, const char* what)
 {
-    assert(values.size() == expected.size());
-    for (std::size_t index = 0; index < expected.size(); ++index)
-    {
-        assert(values[index] == expected[index]);
+    const auto reader = frame.read(field);
+    if (!reader) {
+        std::fprintf(stderr, "%s: cannot read field: %s\n", what, reader.problem() ? reader.problem() : "unknown");
+        assert(false);
+    }
+    assert(reader.width() == width && reader.height() == height);
+    assert(expected.size() == static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+    for (int row = 0; row < height; ++row) {
+        for (int column = 0; column < width; ++column) {
+            const auto actual = reader.physical(column, row);
+            const auto& want = expected[static_cast<std::size_t>(row * width + column)];
+            if (actual.has_value() != want.has_value()
+                || (actual && *actual != *want)) {
+                std::fprintf(stderr, "%s[%d,%d]: physical %s, expected %s\n", what, column, row,
+                    actual ? std::to_string(*actual).c_str() : "invalid",
+                    want ? std::to_string(*want).c_str() : "invalid");
+                assert(false);
+            }
+        }
     }
 }
 
@@ -556,10 +587,8 @@ void expectRange(const RangeFrame& frame,
     assert(frame.xyCoordinateMode == xyMode);
     assert(frame.xScale == xScale);
     assert(frame.yScale == yScale);
-    assert(frame.zScale == 1.0);
     assert(frame.xOffset == xOffset);
     assert(frame.yOffset == yOffset);
-    assert(frame.zOffset == 0.0);
     assert(frame.sensorType == "LMI Gocator");
     assert(frame.rangeField.id == "gocator.range");
     assert(frame.rangeField.displayName == "Range");
@@ -599,12 +628,20 @@ void expectCalibratedSurface(const GraphicsFrame& converted, const bool withImag
     assert(converted.ranges().front().descriptor.displayName == "Range");
     const RangeFrame& range = converted.ranges().front().payload;
     expectRange(range, 3, 2, RangeFrameXYCoordinateMode::UniformPhysical, 0.5, 0.25, 10.0, 20.0);
-    expectArray(range.zValues, {1.0F, 3.0F, 0.0F, 7.0F, 0.0F, 11.0F}, "surface Z");
-    expectMask(range.validMask, {1U, 1U, 0U, 1U, 0U, 1U});
-    expectArray(range.intensity, {10.0F, 20.0F, 30.0F, 40.0F, 50.0F, 60.0F}, "surface intensity");
-    assert(range.intensityBits == 16U);
+    assert(range.z.samples);
+    assert(range.z.scale == 2.0 && range.z.offset == -1.0);
+    assert(range.z.invalidValue && *range.z.invalidValue == -32768.0);
+    assert(range.intensity.samples);
+    assert(range.intensity.scale == 1.0 && range.intensity.offset == 0.0 && !range.intensity.invalidValue);
+    expectStored(converted, range.z.samples, 3, 2,
+        {1.0, 2.0, -32768.0, 4.0, -32768.0, 6.0}, "surface stored Z");
+    expectPhysical(converted, range.z, 3, 2,
+        {1.0, 3.0, std::nullopt, 7.0, std::nullopt, 11.0}, "surface physical Z");
+    expectStored(converted, range.intensity.samples, 3, 2,
+        {10.0, 20.0, 30.0, 40.0, 50.0, 60.0}, "surface stored intensity");
+    expectPhysical(converted, range.intensity, 3, 2,
+        {10.0, 20.0, 30.0, 40.0, 50.0, 60.0}, "surface physical intensity");
     assert(range.intensityField.bitsPerSample == 16U);
-    assert(range.rangeBits == 0U);
     assert(range.frameId == "42");
     assert(converted.metadata().sourceName.empty()); // the SDK fills it at delivery
     assert(converted.metadata().frameId == "42");
@@ -613,20 +650,24 @@ void expectCalibratedSurface(const GraphicsFrame& converted, const bool withImag
 
 } // namespace
 
-/** Ordinary SDK fixtures only: exact source aliases and genuinely derived range. */
+/** Ordinary SDK fixtures only: original source components and direct references. */
 static void verifySourceLayout()
 {
     using Gdp = GoPxLSdk::GoGdpPixelFormat;
-    using Format = GraphicsImagePixelFormat;
     const GocatorDataSetGraphicsFrameAdapter adapter;
-    struct Fixture { Gdp::FormatType source; Gdp::FormatType standard; unsigned filter; Format image; };
+    const auto nativeOrder = [] {
+        const std::uint16_t one = 1U;
+        return *reinterpret_cast<const std::uint8_t*>(&one) == 1U
+            ? GraphicsSampleByteOrder::LittleEndian : GraphicsSampleByteOrder::BigEndian;
+    }();
+    struct Fixture { Gdp::FormatType source; Gdp::FormatType standard; unsigned filter; GraphicsPixelFormat image; };
     const Fixture fixtures[] = {
-        {Gdp::Mono8, Gdp::Mono8, 0, Format::Mono8},
-        {Gdp::Greyscale_8BPP, Gdp::Mono8, 0, Format::Mono8},
-        {Gdp::CFA_8BPP, Gdp::BayerBG8, 1, Format::BayerBG8},
-        {Gdp::CFA_8BPP, Gdp::BayerGB8, 2, Format::BayerGB8},
-        {Gdp::CFA_8BPP, Gdp::BayerRG8, 3, Format::BayerRG8},
-        {Gdp::CFA_8BPP, Gdp::BayerGR8, 4, Format::BayerGR8},
+        {Gdp::Mono8, Gdp::Mono8, 0, GraphicsPixelFormat::Mono8},
+        {Gdp::Greyscale_8BPP, Gdp::Mono8, 0, GraphicsPixelFormat::Mono8},
+        {Gdp::CFA_8BPP, Gdp::BayerBG8, 1, GraphicsPixelFormat::BayerBG8},
+        {Gdp::CFA_8BPP, Gdp::BayerGB8, 2, GraphicsPixelFormat::BayerGB8},
+        {Gdp::CFA_8BPP, Gdp::BayerRG8, 3, GraphicsPixelFormat::BayerRG8},
+        {Gdp::CFA_8BPP, Gdp::BayerGR8, 4, GraphicsPixelFormat::BayerGR8},
     };
     for (const auto& fixture : fixtures) {
         TrackedContextSource storage;
@@ -648,17 +689,33 @@ static void verifySourceLayout()
             assert(source.layout.standardLayoutFormat->code == static_cast<std::uint32_t>(fixture.standard));
         } else {
             assert(source.layout.format->authority == GraphicsFormatAuthority::Pfnc);
+            assert(!source.layout.standardLayoutFormat);
         }
         assert(source.layout.source.containerId == 0x123456789ULL);
-        assert(typed.payload.pixelFormat == fixture.image);
+        assert(source.layout.extent && source.layout.extent->width == 2U && source.layout.extent->height == 2U);
+        assert(source.layout.parts.size() == 1U);
+        const auto& part = source.layout.parts.front();
+        assert(part.extent && part.extent->width == 2U && part.extent->height == 2U);
+        assert(part.raster && part.raster->rowStrideBits == 2U * 8U);
+        assert(part.byteOrder == GraphicsSampleByteOrder::NotApplicable);
+        assert(typed.payload.width == 2 && typed.payload.height == 2);
+        assert(typed.payload.channels[0].componentId == original.descriptor.id);
+        assert(!typed.payload.channels[1]);
+        const auto channelLayout = graphicsChannelLayout(source.layout);
+        assert(channelLayout.problem == nullptr && channelLayout.channels.size() == 1U);
+        assert(channelLayout.channels[0].role == (fixture.source == Gdp::CFA_8BPP
+            ? GraphicsChannelRole::Mosaic : GraphicsChannelRole::Mono));
         assert(source.partBytes.size() == 1U && source.partBytes.front().size() == 4U);
-        assert(typed.payload.data() == source.partBytes.front().data());
-        assert(typed.descriptor.sampleAliases.size() == 1U && typed.descriptor.derivedFromSources.empty());
-        assert(storage.requestedBytes == 4U && storage.usedBytes == 4U);
         const std::uint8_t expected[] = {12, 34, 56, 78};
         assert(std::memcmp(source.partBytes.front().data(), expected, sizeof(expected)) == 0);
+        assert(typed.descriptor.derivedFromSources.empty());
+        assert(storage.requestedBytes == 4U && storage.usedBytes == 4U);
+        const auto view = result->read(typed.payload.channels[0]).view<std::uint8_t>();
+        assert(view && view->data == source.partBytes.front().data());
+        expectStored(*result, typed.payload.channels[0], 2, 2,
+            {12.0, 34.0, 56.0, 78.0}, "Mono8/Bayer stored");
     }
-    // Standard and vendor word samples share the one physical original.
+    // Standard and vendor word samples share one original component without conversion.
     for (const auto format : {Gdp::Mono16, Gdp::Greyscale_16BPP, Gdp::Mono10}) {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet set;
@@ -667,21 +724,35 @@ static void verifySourceLayout()
         set.Add(image);
         const auto result = convertFrame(adapter, set, storage);
         assert(result && result->sourceComponents().size() == 1U && result->images().size() == 1U);
-        const auto& original = result->sourceComponents().front().payload;
+        const auto& original = result->sourceComponents().front();
         const auto& typed = result->images().front();
-        assert(original.layout.format && original.layout.format->code == static_cast<std::uint32_t>(format));
-        assert(typed.payload.data() == original.partBytes.front().data());
-        assert(typed.payload.pixelFormat == (format == Gdp::Mono10 ? Format::Mono10 : Format::Mono16));
+        assert(original.payload.layout.format && original.payload.layout.format->code
+            == static_cast<std::uint32_t>(format));
+        if (format == Gdp::Greyscale_16BPP) {
+            assert(original.payload.layout.format->authority == GraphicsFormatAuthority::Vendor);
+            assert(original.payload.layout.standardLayoutFormat
+                && original.payload.layout.standardLayoutFormat->code == static_cast<std::uint32_t>(Gdp::Mono16));
+        }
+        const auto& part = original.payload.layout.parts.front();
+        assert(part.byteOrder == nativeOrder);
+        assert(part.extent && part.extent->width == 2U && part.extent->height == 1U);
+        assert(part.raster && part.raster->rowStrideBits == 4U * 8U);
+        assert(original.payload.partBytes.size() == 1U && original.payload.partBytes.front().size() == 4U);
+        assert(typed.payload.channels[0].componentId == original.descriptor.id);
         assert(storage.requestedBytes == 4U && storage.usedBytes == 4U);
+        expectStored(*result, typed.payload.channels[0], 2, 1, {256.0, 1023.0}, "word image stored");
+        if (format != Gdp::Mono10) {
+            const auto view = result->read(typed.payload.channels[0]).view<std::uint16_t>();
+            assert(view && view->data == reinterpret_cast<const std::uint16_t*>(
+                original.payload.partBytes.front().data()));
+        }
     }
-    // Normal byte rasters include documented vendor BGR, standard grouped
-    // packing and exact full-scale YCbCr422 orders. The original storage pointer
-    // must be the exact typed pixel span in one physical allocation.
-    struct ByteRasterFixture { Gdp::FormatType source; Format image; };
-    for (const auto& fixture : {ByteRasterFixture{Gdp::BGR_8BPC, Format::BGR24},
-                                ByteRasterFixture{Gdp::Mono12Packed, Format::Mono12},
-                                ByteRasterFixture{Gdp::YCbCr422_8, Format::YCbCr422_8},
-                                ByteRasterFixture{Gdp::YCbCr422_8_CbYCrY, Format::YCbCr422_8_CbYCrY}}) {
+    // Normal byte rasters include documented vendor BGR, packed 12-bit and exact YCbCr422 orders.
+    struct ByteRasterFixture { Gdp::FormatType source; GraphicsPixelFormat image; std::size_t channels; };
+    for (const auto& fixture : {ByteRasterFixture{Gdp::BGR_8BPC, GraphicsPixelFormat::BGR8, 3U},
+                                ByteRasterFixture{Gdp::Mono12Packed, GraphicsPixelFormat::Mono12Packed, 1U},
+                                ByteRasterFixture{Gdp::YCbCr422_8, GraphicsPixelFormat::YCbCr422_8, 3U},
+                                ByteRasterFixture{Gdp::YCbCr422_8_CbYCrY, GraphicsPixelFormat::YCbCr422_8_CbYCrY, 3U}}) {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet set;
         auto image = std::make_shared<GoPxLSdk::GoGdpImage>();
@@ -693,22 +764,37 @@ static void verifySourceLayout()
         set.Add(image);
         const auto result = convertFrame(adapter, set, storage);
         assert(result && result->sourceComponents().size() == 1U && result->images().size() == 1U);
-        const auto& original = result->sourceComponents().front().payload;
+        const auto& original = result->sourceComponents().front();
         const auto& typed = result->images().front();
-        assert(original.layout.format && original.layout.format->code == static_cast<std::uint32_t>(fixture.source));
-        assert(typed.payload.pixelFormat == fixture.image);
-        assert(original.partBytes.size() == 1U);
-        assert(original.partBytes.front().size() == bytes.size());
-        assert(typed.payload.pixels.size() == bytes.size());
-        assert(typed.payload.data() == original.partBytes.front().data());
-        assert(std::memcmp(original.partBytes.front().data(), bytes.data(), bytes.size()) == 0);
-        assert(std::memcmp(typed.payload.data(), bytes.data(), bytes.size()) == 0);
+        assert(original.payload.layout.format && original.payload.layout.format->code
+            == static_cast<std::uint32_t>(fixture.source));
+        if (fixture.source == Gdp::BGR_8BPC) {
+            assert(original.payload.layout.format->authority == GraphicsFormatAuthority::Vendor);
+            assert(original.payload.layout.standardLayoutFormat
+                && original.payload.layout.standardLayoutFormat->code
+                    == static_cast<std::uint32_t>(fixture.image));
+        } else if (fixture.source == Gdp::Mono12Packed) {
+            assert(original.payload.layout.format->authority == GraphicsFormatAuthority::GigEVision);
+        } else {
+            assert(original.payload.layout.format->authority == GraphicsFormatAuthority::Pfnc);
+        }
+        const auto channelLayout = graphicsChannelLayout(original.payload.layout);
+        assert(channelLayout.problem == nullptr && channelLayout.channels.size() == fixture.channels);
+        assert(typed.payload.channels[0].componentId == original.descriptor.id);
+        assert(typed.payload.channels[fixture.channels - 1U].componentId == original.descriptor.id);
+        if (fixture.channels == 3U)
+            assert(!typed.payload.channels[3]);
+        assert(original.payload.partBytes.size() == 1U);
+        assert(original.payload.partBytes.front().size() == bytes.size());
+        assert(std::memcmp(original.payload.partBytes.front().data(), bytes.data(), bytes.size()) == 0);
         assert(storage.requestedBytes == bytes.size() && storage.usedBytes == bytes.size());
-        assert(typed.descriptor.sampleAliases.size() == 1U
-            && typed.descriptor.sampleAliases[0].sample == GraphicsAliasedSample::ImagePixels
-            && typed.descriptor.sampleAliases[0].sourceComponentId == result->sourceComponents().front().descriptor.id
-            && typed.descriptor.sampleAliases[0].partIndex == 0U);
-        assert(typed.descriptor.derivedFromSources.empty());
+        if (fixture.source == Gdp::BGR_8BPC) {
+            expectStored(*result, typed.payload.channels[0], 2, 1, {3.0, 6.0}, "BGR blue");
+            expectStored(*result, typed.payload.channels[1], 2, 1, {4.0, 7.0}, "BGR green");
+            expectStored(*result, typed.payload.channels[2], 2, 1, {5.0, 8.0}, "BGR red");
+        } else if (fixture.source == Gdp::Mono12Packed) {
+            expectStored(*result, typed.payload.channels[0], 2, 1, {561.0, 2748.0}, "Mono12Packed");
+        }
     }
     // The documented vendor BGRX code has an unused fourth channel, not alpha;
     // without a normative typed view it remains an original source only.
@@ -725,23 +811,21 @@ static void verifySourceLayout()
         assert(original.layout.format && original.layout.format->code == Gdp::BGRX_8BPC);
         assert(original.layout.format->authority == GraphicsFormatAuthority::Vendor);
         assert(!original.layout.standardLayoutFormat);
+        assert(original.layout.channels.empty());
+        assert(graphicsChannelLayout(original.layout).problem != nullptr);
         assert(std::memcmp(original.partBytes.front().data(), bytes.data(), bytes.size()) == 0);
         assert(storage.requestedBytes == bytes.size() && storage.usedBytes == bytes.size());
     }
-    // Color word formats previously lacked a legacy presentation mapping,
-    // but the original SDK word type provides native endian evidence.
-    struct ColorWordFixture { Gdp::FormatType format; Format expected; };
+    // Color word formats keep native endian evidence from the SDK word type and
+    // keep the reported row stride when it has padding.
+    struct ColorWordFixture { Gdp::FormatType format; };
     const ColorWordFixture colorWords[] = {
-        {Gdp::Rgb10, Format::RGB10}, {Gdp::Bgr10, Format::BGR10},
-        {Gdp::Rgb12, Format::RGB12}, {Gdp::Bgr12, Format::BGR12},
+        {Gdp::Rgb10}, {Gdp::Bgr10}, {Gdp::Rgb12}, {Gdp::Bgr12},
     };
     const std::vector<k16u> words{11, 22, 33, 44, 55, 66, 0xa5a5,
                                  77, 88, 99, 111, 222, 333, 0x5a5a};
     constexpr std::size_t stride = 7U * sizeof(k16u);
     const auto originalByteCount = words.size() * sizeof(k16u);
-    const k16u one = 1U;
-    const auto nativeOrder = *reinterpret_cast<const k8u*>(&one) == 1U
-        ? GraphicsSampleByteOrder::LittleEndian : GraphicsSampleByteOrder::BigEndian;
     for (const auto& fixture : colorWords) {
         for (const bool typedWords : {true, false}) {
             TrackedContextSource storage;
@@ -771,22 +855,27 @@ static void verifySourceLayout()
             // Includes both original inter-row/end-of-row padding words.
             assert(std::memcmp(original.partBytes.front().data(), words.data(), originalByteCount) == 0);
             assert(storage.requestedBytes == originalByteCount && storage.usedBytes == originalByteCount);
-            const bool exact = typedWords && nativeOrder == GraphicsSampleByteOrder::LittleEndian;
-            if (exact) {
+            if (typedWords) {
                 assert(frame.images().size() == 1U);
                 const auto& view = frame.images().front();
-                assert(view.payload.pixelFormat == fixture.expected && view.payload.packing == GraphicsImagePacking::LowBits);
-                assert(view.payload.stride == stride);
-                assert(view.payload.data() == original.partBytes.front().data());
-                assert(view.descriptor.sampleAliases.size() == 1U && view.descriptor.derivedFromSources.empty());
+                assert(view.payload.channels[0].componentId == frame.sourceComponents().front().descriptor.id);
+                assert(view.payload.channels[1].componentId == frame.sourceComponents().front().descriptor.id);
+                assert(view.payload.channels[2].componentId == frame.sourceComponents().front().descriptor.id);
+                expectStored(frame, view.payload.channels[0], 2, 2,
+                    {11.0, 44.0, 77.0, 111.0}, "color word channel 0");
+                expectStored(frame, view.payload.channels[1], 2, 2,
+                    {22.0, 55.0, 88.0, 222.0}, "color word channel 1");
+                expectStored(frame, view.payload.channels[2], 2, 2,
+                    {33.0, 66.0, 99.0, 333.0}, "color word channel 2");
                 assert(converted.anomalies.imageCount == 0U);
             } else {
                 assert(frame.images().empty());
+                assert(converted.anomalies.imageCount == 1U);
+                assert(converted.anomalies.images[0].reason == ImageReason::UnsupportedFormat);
             }
         }
     }
-    // Range calibration changes the samples; retain both native arrays and one
-    // explicit ancestry relation to the separately allocated Float32 range.
+    // Range calibration stays as stored 16-bit codes plus double scale/offset on the fields.
     {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet set;
@@ -794,19 +883,98 @@ static void verifySourceLayout()
         GoGdpMsgTests::setUniformSurface(*surface, 2, 1, {1.0, 1.0, 2.0}, {0.0, 0.0, 1.0},
             {3, 5}, {20, 40});
         set.Add(surface);
-        auto result = convertFrame(adapter, set, storage);
-        assert(result && result->sourceComponents().size() == 1U && result->ranges().size() == 1U);
-        const auto& original = result->sourceComponents().front();
-        const auto& typed = result->ranges().front();
+        auto converted = convertFrame(adapter, set, storage);
+        assert(converted && converted->sourceComponents().size() == 1U && converted->ranges().size() == 1U);
+        const auto& original = converted->sourceComponents().front();
+        const auto& range = converted->ranges().front();
+        assert(original.descriptor.id == "gdp-original-0");
+        assert(original.payload.layout.format
+            && original.payload.layout.format->authority == GraphicsFormatAuthority::Vendor
+            && original.payload.layout.format->code == static_cast<std::uint64_t>(GoPxLSdk::MessageType::UNIFORM_SURFACE)
+            && original.payload.layout.format->vendorAuthority == "LMI.GoPxL.GDP.MessageType");
+        const auto channels = graphicsChannelLayout(original.payload.layout);
+        assert(channels.problem == nullptr && channels.channels.size() == 2U);
+        assert(channels.channels[0].role == GraphicsChannelRole::CoordinateC);
+        assert(channels.channels[0].type == GraphicsSampleType::Signed && channels.channels[0].bits == 16U);
+        assert(channels.channels[1].role == GraphicsChannelRole::Intensity);
+        assert(channels.channels[1].type == GraphicsSampleType::Unsigned && channels.channels[1].bits == 16U);
+        assert(channels.channels[0].position && channels.channels[0].position->part == 0U);
+        assert(channels.channels[0].position->rowStepBits == 32);
+        assert(channels.channels[1].position && channels.channels[1].position->part == 1U);
+        assert(channels.channels[1].position->rowStepBits == 32);
         assert(original.payload.partBytes.size() == 2U);
-        assert(typed.descriptor.derivedFromSources.size() == 1U && typed.descriptor.sampleAliases.empty());
-        assert(typed.descriptor.derivedFromSources.front().sourceComponentId == original.descriptor.id);
-        assert(original.payload.partBytes.front().size() == 2 * sizeof(k16s));
-        const k16s range[] = {3, 5};
-        assert(std::memcmp(original.payload.partBytes.front().data(), range, sizeof(range)) == 0);
-        assert(typed.payload.zValues[0] == 7.0F && typed.payload.zValues[1] == 11.0F);
-        assert(typed.payload.intensity[0] == 20.0F && typed.payload.intensity[1] == 40.0F);
+        assert(original.payload.partBytes[0].size() == 2U * sizeof(k16s));
+        assert(original.payload.partBytes[1].size() == 2U * sizeof(k16u));
+        const k16s storedRange[] = {3, 5};
+        const k16u storedIntensity[] = {20, 40};
+        assert(std::memcmp(original.payload.partBytes[0].data(), storedRange, sizeof(storedRange)) == 0);
+        assert(std::memcmp(original.payload.partBytes[1].data(), storedIntensity, sizeof(storedIntensity)) == 0);
+        const RangeFrame& fields = range.payload;
+        assert(fields.z.samples.componentId == original.descriptor.id && fields.z.samples.channel == 0U);
+        assert(fields.intensity.samples.componentId == original.descriptor.id && fields.intensity.samples.channel == 1U);
+        assert(fields.z.scale == 2.0 && fields.z.offset == 1.0);
+        assert(fields.z.invalidValue && *fields.z.invalidValue == -32768.0);
+        assert(fields.intensity.scale == 1.0 && fields.intensity.offset == 0.0);
+        assert(!fields.intensity.invalidValue);
+        expectRange(fields, 2, 1, RangeFrameXYCoordinateMode::UniformPhysical, 1.0, 1.0, 0.0, 0.0);
+        expectStored(*converted, fields.z.samples, 2, 1, {3.0, 5.0}, "range stored Z");
+        expectPhysical(*converted, fields.z, 2, 1, {7.0, 11.0}, "range physical Z");
+        expectStored(*converted, fields.intensity.samples, 2, 1, {20.0, 40.0}, "range stored intensity");
+        expectPhysical(*converted, fields.intensity, 2, 1, {20.0, 40.0}, "range physical intensity");
+        assert(range.descriptor.derivedFromSources.empty());
+        assert(storage.requestedBytes == 8U && storage.usedBytes == 8U);
     }
+}
+
+/** A frame built on reserved fixed memory keeps its original samples in place. */
+static void verifyFixedBufferNoCopy()
+{
+    const k16s samples[] = {3, 5};
+    GraphicsFrameBuilder builder;
+    const std::size_t bytes = sizeof(samples);
+    auto* const buffer = builder.reserve(bytes);
+    assert(buffer != nullptr);
+    std::memcpy(buffer, samples, bytes);
+    GraphicsSampleComponentLayout layout;
+    layout.format = GraphicsFormatIdentity{GraphicsFormatAuthority::Vendor,
+        static_cast<std::uint64_t>(GoPxLSdk::MessageType::UNIFORM_SURFACE), std::nullopt,
+        "LMI.GoPxL.GDP.MessageType"};
+    GraphicsSamplePartLayout part;
+    part.kind = GraphicsSampleStorageKind::Raster;
+    part.extent = GraphicsSampleExtent{2U, 1U};
+    part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::LinePadded, 32U};
+    part.byteOrder = GraphicsSampleByteOrder::LittleEndian;
+    layout.parts.push_back(part);
+    GraphicsChannel channel;
+    channel.role = GraphicsChannelRole::CoordinateC;
+    channel.type = GraphicsSampleType::Signed;
+    channel.bits = 16U;
+    GraphicsSamplePosition position;
+    position.part = 0U;
+    position.firstBit = 0U;
+    position.groupStepBits = 16U;
+    position.rowStepBits = 32;
+    position.wordBits = 16U;
+    position.byteOrder = GraphicsSampleByteOrder::LittleEndian;
+    position.bitOrder = GraphicsSampleBitOrder::LeastSignificantFirst;
+    channel.position = position;
+    layout.channels.push_back(channel);
+    auto original = builder.addSourceComponent("gdp-original-0", layout,
+        std::vector<GraphicsSamplePartSource>{{buffer, bytes}}, "GDP range source", "primary");
+    auto range = builder.addRange("range", 2, 1);
+    range->lengthUnit = GraphicsLengthUnit::Millimeter;
+    range->z.samples = original.channel(0);
+    range->z.scale = 2.0;
+    range->z.offset = 1.0;
+    range->z.invalidValue = -32768.0;
+    range->xyCoordinateMode = RangeFrameXYCoordinateMode::PixelGrid;
+    auto published = builder.publish();
+    assert(published);
+    const GraphicsFrame& frame = published.value();
+    assert(frame.sourceComponents().front().payload.partBytes.front().data() == buffer);
+    const auto view = frame.read(frame.ranges().front().payload.z.samples).view<std::int16_t>();
+    assert(view && view->data == reinterpret_cast<const std::int16_t*>(buffer));
+    expectPhysical(frame, frame.ranges().front().payload.z, 2, 1, {7.0, 11.0}, "fixed buffer physical Z");
 }
 
 int main(int argc, char** argv)
@@ -814,6 +982,7 @@ int main(int argc, char** argv)
     // Builds the kApi type and allocator assembly the synthetic message arrays need.
     gocator::GocatorSdkRuntime::ensureInitialized();
     verifySourceLayout();
+    verifyFixedBufferNoCopy();
     if (argc == 2 && std::strcmp(argv[1], "--source-layout") == 0) return 0;
     GoPxLSdk::GoDataSet empty;
     GocatorDataSetGraphicsFrameAdapter adapter;
@@ -821,9 +990,8 @@ int main(int argc, char** argv)
 
     assert(!convertFrame(adapter, empty, localSource).has_value());
     GocatorRangeRejection rejection;
-    using Rejection = GocatorRangeRejection::Reason;
     assert(!convertFrameWithRejection(adapter, empty, localSource, rejection).has_value());
-    assert(rejection.reason == Rejection::MissingRange);
+    assert(rejection.reason == RangeReason::MissingRange);
 
     // An empty dataset yields no parts; the SDK caller reports that as one failed frame.
 
@@ -839,20 +1007,17 @@ int main(int argc, char** argv)
         const auto& result = converted->images().front().payload;
         assert(result.isValid());
         assert(result.width == 2 && result.height == 2);
-        assert(result.pixelFormat == GraphicsImagePixelFormat::Mono8);
-        assert(result.pixels.size() == 4U);
-        assert(result.data()[0] == 0U && result.data()[1] == 64U
-            && result.data()[2] == 128U && result.data()[3] == 255U);
         assert(converted->sourceComponents().size() == 1U);
         const auto& original = converted->sourceComponents().front();
         assert(original.payload.partBytes.size() == 1U);
-        assert(original.payload.partBytes.front().data() == result.data());
-        assert(original.payload.partBytes.front().size() == result.pixels.size());
-        assert(converted->images().front().descriptor.sampleAliases.size() == 1U);
-        assert(converted->images().front().descriptor.sampleAliases.front().sourceComponentId == original.descriptor.id);
+        assert(original.payload.partBytes.front().size() == 4U);
+        assert(converted->images().front().descriptor.derivedFromSources.empty());
+        const auto view = converted->read(result.channels[0]).view<std::uint8_t>();
+        assert(view && view->data == original.payload.partBytes.front().data());
+        expectStored(*converted, result.channels[0], 2, 2, {0.0, 64.0, 128.0, 255.0}, "Mono8 stored");
         assert(converted->metadata().frameId == "42");
         // Both kinds are always requested now, so an image-only dataset counts the missing range.
-        assert(rejection.reason == Rejection::MissingRange);
+        assert(rejection.reason == RangeReason::MissingRange);
         assert(rejection.frameRetained && rejection.imageRetained && !rejection.rangeRetained);
     }
 
@@ -866,12 +1031,15 @@ int main(int argc, char** argv)
         dataSet.Add(image);
         const auto converted = convertFrame(adapter, dataSet, storage);
         assert(converted && converted->images().size() == 1U);
-        const auto& result = converted->images().front().payload;
-        assert(result.pixelFormat == GraphicsImagePixelFormat::Mono16);
-        assert(result.pixels.size() == 4U && storage.calls == 1U && storage.reserveCalls == 1U
+        assert(storage.calls == 1U && storage.reserveCalls == 1U
             && storage.requestedBytes == 4U && storage.usedBytes == 4U);
-        const auto* samples = reinterpret_cast<const std::byte*>(result.data());
+        const auto& result = converted->images().front().payload;
+        assert(result.channels[0]);
+        const auto view = converted->read(result.channels[0]).view<std::uint16_t>();
+        assert(view);
+        const auto* const samples = reinterpret_cast<const std::byte*>(view->data);
         assert(samples >= storage.lastBackingBase && samples < storage.lastBackingBase + storage.usedBytes);
+        expectStored(*converted, result.channels[0], 2, 1, {256.0, 4096.0}, "Mono16 stored");
         assert(converted->metadata().frameId == "9");
     }
 
@@ -884,14 +1052,11 @@ int main(int argc, char** argv)
         const auto converted = convertFrame(adapter, dataSet, localSource);
         assert(converted && converted->images().size() == 1U);
         const auto& result = converted->images().front().payload;
-        assert(result.pixelFormat == GraphicsImagePixelFormat::BayerGR10);
-        assert(result.packing == GraphicsImagePacking::LowBits);
-        assert(result.stride == 4 && result.pixels.size() == 8U);
-        const auto* samples = reinterpret_cast<const std::uint16_t*>(result.data());
-        assert((samples[0] & 0x3FFU) == 0U);
-        assert((samples[1] & 0x3FFU) == 64U);
-        assert((samples[2] & 0x3FFU) == 128U);
-        assert((samples[3] & 0x3FFU) == 1023U);
+        assert(result.channels[0]);
+        const auto layout = graphicsChannelLayout(converted->sourceComponents().front().payload.layout);
+        assert(layout.problem == nullptr && layout.channels.size() == 1U);
+        assert(layout.channels[0].role == GraphicsChannelRole::Mosaic && layout.channels[0].bits == 10U);
+        expectStored(*converted, result.channels[0], 2, 2, {0.0, 64.0, 128.0, 1023.0}, "BayerGR10 stored");
     }
 
     {
@@ -903,9 +1068,10 @@ int main(int argc, char** argv)
         const auto converted = convertFrame(adapter, dataSet, localSource);
         assert(converted && converted->images().size() == 1U);
         const auto& result = converted->images().front().payload;
-        assert(result.pixelFormat == GraphicsImagePixelFormat::Mono12);
-        assert(result.packing == GraphicsImagePacking::Packed);
-        assert(result.stride == 3 && result.pixels.size() == 3U);
+        assert(result.channels[0]);
+        const auto layout = graphicsChannelLayout(converted->sourceComponents().front().payload.layout);
+        assert(layout.problem == nullptr && layout.channels.size() == 1U && layout.channels[0].bits == 12U);
+        expectStored(*converted, result.channels[0], 2, 1, {291.0, 2748.0}, "Mono12p stored");
     }
 
     {
@@ -917,10 +1083,12 @@ int main(int argc, char** argv)
         // The packed formats of GigE Vision put two samples into three bytes, unlike the "p" formats.
         const auto converted = convertFrame(adapter, dataSet, localSource);
         assert(converted && converted->images().size() == 1U);
-        const auto& result = converted->images().front().payload;
-        assert(result.pixelFormat == GraphicsImagePixelFormat::Mono12);
-        assert(result.packing == GraphicsImagePacking::PackedPairs);
-        assert(result.stride == 3 && result.pixels.size() == 3U);
+        const auto& source = converted->sourceComponents().front().payload;
+        assert(converted->images().front().payload.channels[0].componentId
+            == converted->sourceComponents().front().descriptor.id);
+        assert(source.partBytes.front().size() == 3U);
+        expectStored(*converted, converted->images().front().payload.channels[0], 2, 1,
+            {561.0, 2748.0}, "Mono12Packed stored");
     }
 
     {
@@ -931,10 +1099,14 @@ int main(int argc, char** argv)
         dataSet.Add(image);
         const auto converted = convertFrame(adapter, dataSet, localSource);
         assert(converted && converted->images().size() == 1U);
+        const auto& source = converted->sourceComponents().front().payload;
+        assert(source.partBytes.size() == 1U && source.partBytes.front().size() == 6U);
+        const auto& part = source.layout.parts.front();
+        assert(part.raster && part.raster->rowStrideBits == 3U * 8U);
+        const std::uint8_t expected[] = {1, 2, 0, 3, 4, 0};
+        assert(std::memcmp(source.partBytes.front().data(), expected, sizeof(expected)) == 0);
         const auto& result = converted->images().front().payload;
-        assert(result.stride == 3 && result.pixels.size() == 6U);
-        assert(result.data()[0] == 1U && result.data()[1] == 2U);
-        assert(result.data()[3] == 3U && result.data()[4] == 4U);
+        expectStored(*converted, result.channels[0], 2, 2, {1.0, 2.0, 3.0, 4.0}, "padded Mono8 stored");
     }
 
     {
@@ -949,11 +1121,11 @@ int main(int argc, char** argv)
         const auto converted = convertFrameWithRejection(adapter,
             dataSet, localSource, rejection, &evidence, nullptr, &anomalies);
         assert(converted && converted->images().size() == 1U);
-        assert(converted->images().front().payload.pixelFormat == GraphicsImagePixelFormat::Mono8);
-        assert(converted->images().front().payload.data()[0] == 255U);
-        assert(evidence.reason == GraphicsImageFailure::InvalidStride && evidence.imageRetained);
+        const auto& imageResult = converted->images().front().payload;
+        expectStored(*converted, imageResult.channels[0], 1, 1, {255.0}, "pixel-size mismatch stored");
+        assert(evidence.reason == ImageReason::InvalidStride && evidence.imageRetained);
         assert(anomalies.imageCount == 1U && anomalies.rangeCount == 1U
-            && anomalies.ranges[0].reason == Rejection::MissingRange);
+            && anomalies.ranges[0].reason == RangeReason::MissingRange);
     }
 
     {
@@ -962,15 +1134,16 @@ int main(int argc, char** argv)
         GoGdpMsgTests::setImageBuffer(*image, 3, 1, GoPxLSdk::GoGdpPixelFormat::YCbCr422_8,
             2U, 6U, std::vector<k8u>{1, 2, 3, 4, 5, 6});
         dataSet.Add(image);
-        // An odd-width 4:2:2 image has no exact typed view; preserve its original bytes.
+        // An odd-width 4:2:2 image has no complete typed view; preserve its original bytes.
         GocatorImageRejection evidence;
         const auto converted = convertFrameWithRejection(adapter,
             dataSet, localSource, rejection, &evidence);
         assert(converted && converted->images().empty() && converted->sourceComponents().size() == 1U);
         const auto& original = converted->sourceComponents().front().payload;
         assert(original.partBytes.front().size() == 6U);
-        assert(original.partBytes.front()[0] == 1U && original.partBytes.front()[5] == 6U);
-        assert(evidence.reason == GraphicsImageFailure::OddWidth && evidence.frameRetained && !evidence.imageRetained);
+        const std::uint8_t expected[] = {1, 2, 3, 4, 5, 6};
+        assert(std::memcmp(original.partBytes.front().data(), expected, sizeof(expected)) == 0);
+        assert(evidence.reason == ImageReason::OddWidth && evidence.frameRetained && !evidence.imageRetained);
     }
 
     {
@@ -987,8 +1160,8 @@ int main(int argc, char** argv)
         assert(original.partBytes.front()[0] == 1U);
     }
 
-    // Image + uniform surface in one managed builder transaction: alignment padding between
-    // image (1 byte) and range (4-byte float aligned) must match tracked usedBytes exactly.
+    // Image + uniform surface in one managed builder transaction: both original components fit one
+    // planned frame allocation and keep their samples in place.
     {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet dataSet;
@@ -1007,35 +1180,33 @@ int main(int argc, char** argv)
         assert(converted->ranges().front().descriptor.groupId == "primary");
         assert(converted->images().front().descriptor.groupId == "primary");
         assert(converted->sourceComponents().size() == 2U);
-        const auto& ancestry = converted->ranges().front().descriptor.derivedFromSources;
-        assert(ancestry.size() == 1U);
+        assert(converted->ranges().front().descriptor.derivedFromSources.empty());
         const auto& rangeSource = converted->sourceComponents().front();
-        assert(ancestry.front().sourceComponentId == rangeSource.descriptor.id);
+        assert(rangeSource.descriptor.id == "gdp-original-2");
         assert(rangeSource.payload.partBytes.size() == 1U);
         assert(rangeSource.payload.partBytes.front().size() == sizeof(k16s));
         k16s nativeWord = 0;
         std::memcpy(&nativeWord, rangeSource.payload.partBytes.front().data(), sizeof(nativeWord));
-        assert(nativeWord == 1 && converted->ranges().front().payload.zValues[0] == 1.0F);
-        assert(static_cast<const void*>(rangeSource.payload.partBytes.front().data())
-            != static_cast<const void*>(converted->ranges().front().payload.zValues.data()));
+        assert(nativeWord == 1);
+        const RangeFrame& range = converted->ranges().front().payload;
+        assert(range.z.samples.componentId == rangeSource.descriptor.id);
+        expectStored(*converted, range.z.samples, 1, 1, {1.0}, "image+range stored Z");
+        expectPhysical(*converted, range.z, 1, 1, {1.0}, "image+range physical Z");
+        const auto rangeView = converted->read(range.z.samples).view<std::int16_t>();
+        assert(rangeView && rangeView->data
+            == reinterpret_cast<const std::int16_t*>(rangeSource.payload.partBytes.front().data()));
         assert(converted->images().front().descriptor.registration == GraphicsImageRegistration::Unregistered);
         assert(storage.calls == 1U && storage.reserveCalls == 1U);
-        graphics_frame_detail::GraphicsRangeFrameLayout expectedRangeLayout;
-        expectedRangeLayout.width = 1;
-        expectedRangeLayout.height = 1;
-        const auto expectedRangePlan = graphics_frame_detail::planGraphicsRangeWrite(expectedRangeLayout);
-        assert(expectedRangePlan);
-        std::size_t expectedBytes = 0U;
-        assert(graphics_frame_detail::appendGraphicsAligned(expectedBytes, sizeof(k16s), 1U));
-        assert(graphics_frame_detail::appendGraphicsAligned(expectedBytes, 1U, 1U));
-        assert(graphics_frame_detail::appendGraphicsAligned(expectedBytes, expectedRangePlan.value().totalBytes, expectedRangePlan.value().alignment));
-        assert(storage.requestedBytes == expectedBytes && storage.usedBytes == expectedBytes);
-        assert(converted->images().front().payload.pixels.allocation().get()
-            == converted->ranges().front().payload.zValues.allocation().get());
-        assert(converted->images().front().payload.pixels.allocation()->state() == GraphicsAllocationState::Published);
-        assert(converted->ranges().front().payload.zValues.allocation()->state() == GraphicsAllocationState::Published);
-        assert(rejection.reason == Rejection::None && rejection.rangeRetained
-            && rejection.imageRetained);
+        assert(storage.usedBytes == storage.requestedBytes);
+        const auto& imageSource = converted->sourceComponents()[1U];
+        assert(imageSource.descriptor.id == "gdp-original-1");
+        assert(converted->images().front().payload.channels[0].componentId == imageSource.descriptor.id);
+        assert(imageSource.payload.partBytes.front().allocation().get()
+            == rangeSource.payload.partBytes.front().allocation().get());
+        assert(imageSource.payload.partBytes.front().allocation()->state() == GraphicsAllocationState::Published);
+        assert(rangeSource.payload.partBytes.front().allocation()->state() == GraphicsAllocationState::Published);
+        expectStored(*converted, converted->images().front().payload.channels[0], 1, 1, {255.0}, "image+range stored pixel");
+        assert(rejection.reason == RangeReason::None && rejection.rangeRetained && rejection.imageRetained);
     }
 
     {
@@ -1048,9 +1219,9 @@ int main(int argc, char** argv)
         const auto converted = convertFrameWithRejection(adapter,
             dataSet, localSource, rejection, &imageRejection);
         assert(converted && converted->images().size() == 1U && converted->ranges().empty());
-        assert(rejection.reason == Rejection::MissingRange);
+        assert(rejection.reason == RangeReason::MissingRange);
         assert(rejection.frameRetained && rejection.imageRetained && !rejection.rangeRetained);
-        assert(imageRejection.reason == GraphicsImageFailure::None && imageRejection.imageRetained);
+        assert(imageRejection.reason == ImageReason::None && imageRejection.imageRetained);
     }
 
     {
@@ -1065,8 +1236,12 @@ int main(int argc, char** argv)
         dataSet.Add(surface);
         const auto converted = convertFrameWithRejection(adapter, dataSet, localSource, rejection);
         assert(converted && converted->images().size() == 1U && converted->ranges().size() == 1U);
-        assert(converted->images().front().payload.pixelFormat == GraphicsImagePixelFormat::Mono12);
-        assert(rejection.reason == Rejection::None && rejection.rangeRetained);
+        const auto& imageChannel = converted->images().front().payload.channels[0];
+        bool imageSourceFound = false;
+        for (const auto& source : converted->sourceComponents())
+            if (source.descriptor.id == imageChannel.componentId) imageSourceFound = true;
+        assert(imageSourceFound);
+        assert(rejection.reason == RangeReason::None && rejection.rangeRetained);
     }
 
     {
@@ -1080,8 +1255,8 @@ int main(int argc, char** argv)
             dataSet, localSource, rejection, &imageRejection);
         assert(converted && converted->images().empty() && converted->ranges().empty()
             && converted->sourceComponents().size() == 1U);
-        assert(rejection.reason == Rejection::MissingRange && rejection.frameRetained);
-        assert(imageRejection.reason == GraphicsImageFailure::UnsupportedFormat
+        assert(rejection.reason == RangeReason::MissingRange && rejection.frameRetained);
+        assert(imageRejection.reason == ImageReason::UnsupportedFormat
             && imageRejection.frameRetained && !imageRejection.imageRetained);
     }
 
@@ -1092,14 +1267,14 @@ int main(int argc, char** argv)
             1, 1, {10, 20});
         dataSet.Add(image);
         GocatorImageRejection evidence;
-        // A narrow source stride is copied row by row into the minimum GraphicsEngine stride.
+        // A narrow source stride cannot describe its rows; the original bytes stay as they are.
         const auto frame = convertFrameWithRejection(adapter, dataSet, localSource, rejection, &evidence);
-        assert(frame && frame->images().size() == 1U);
-        const auto& fitted = frame->images().front().payload;
-        assert(fitted.stride == 2 && fitted.pixels.size() == 4U);
-        assert(fitted.data()[0] == 10U && fitted.data()[1] == 0U);
-        assert(fitted.data()[2] == 20U && fitted.data()[3] == 0U);
-        assert(evidence.reason == GraphicsImageFailure::StrideBelowMinimum && evidence.imageRetained);
+        assert(frame && frame->images().empty() && frame->sourceComponents().size() == 1U);
+        const auto& original = frame->sourceComponents().front().payload;
+        assert(original.partBytes.front().size() == 2U);
+        const std::uint8_t expected[] = {10, 20};
+        assert(std::memcmp(original.partBytes.front().data(), expected, sizeof(expected)) == 0);
+        assert(evidence.reason == ImageReason::StrideBelowMinimum && !evidence.imageRetained);
         assert(evidence.reportedStride == 1U && evidence.minimumRowBytes == 2U);
         assert(evidence.readableBytes == 2U && evidence.requiredBytes == 4U);
     }
@@ -1114,11 +1289,12 @@ int main(int argc, char** argv)
         TrackedContextSource storage;
         const auto frame = convertFrame(adapter, dataSet, storage);
         assert(frame && frame->images().size() == 1U);
-        assert(frame->images().front().payload.pixels.size() == 3U);
-        assert(storage.calls == 1U && storage.requestedBytes == 9U && storage.usedBytes == 9U);
+        assert(frame->sourceComponents().front().payload.partBytes.front().size() == 6U);
+        expectStored(*frame, frame->images().front().payload.channels[0], 2, 1, {10.0, 20.0}, "declared height row");
+        assert(storage.calls == 1U && storage.requestedBytes == 6U && storage.usedBytes == 6U);
     }
 
-    // NoReadyCredit and ClassRefused drop image-only frames before any reserve/copy.
+    // NoReadyCredit and ClassRefused drop image-only frames before any allocation.
     for (const auto err : {GraphicsFrameError::NoReadyCredit, GraphicsFrameError::ClassRefused,
                            GraphicsFrameError::ClassNotPrepared}) {
         TrackedContextSource refusing;
@@ -1136,7 +1312,7 @@ int main(int argc, char** argv)
             dataSet, refusing, rejection, &imageRejection, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == err);
-        assert(imageRejection.reason == GraphicsImageFailure::StorageRefused);
+        assert(imageRejection.reason == ImageReason::StorageRefused);
         assert(refusing.liveAllocations() == 0U);
     }
 
@@ -1159,7 +1335,7 @@ int main(int argc, char** argv)
             dataSet, refusing, rejection, nullptr, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == GraphicsFrameError::ClassRefused);
-        assert(rejection.reason == Rejection::StorageRefused);
+        assert(rejection.reason == RangeReason::StorageRefused);
         assert(refusing.liveAllocations() == 0U);
     }
 
@@ -1175,11 +1351,14 @@ int main(int argc, char** argv)
             std::vector<k8u>{255});
         dataSet.Add(image);
         TrackedContextSource storage;
-        // A short range no longer drops the frame: both parts publish and the shortfall is counted.
+        // A short range does not drop the frame: both parts publish and the shortfall is counted.
         const auto converted = convertFrameWithRejection(adapter, dataSet, storage, rejection);
         assert(converted && converted->images().size() == 1U && converted->ranges().size() == 1U);
-        assert(rejection.reason == Rejection::TruncatedData);
+        assert(rejection.reason == RangeReason::TruncatedData);
         assert(storage.calls == 1U && storage.usedBytes == storage.requestedBytes);
+        const auto& range = converted->ranges().front().payload;
+        expectStored(*converted, range.z.samples, 3, 1, {1.0, 2.0, std::nullopt}, "truncated range stored");
+        expectPhysical(*converted, range.z, 3, 1, {1.0, 2.0, std::nullopt}, "truncated range physical");
     }
 
     {
@@ -1195,15 +1374,14 @@ int main(int argc, char** argv)
         dataSet.Add(validSurface);
         const auto converted = convertFrameWithRejection(adapter, dataSet, localSource, rejection);
         assert(converted && converted->ranges().size() == 2U);
-        assert(rejection.reason == Rejection::TruncatedData);
+        assert(rejection.reason == RangeReason::TruncatedData);
         assert(rejection.partCount == 2U && rejection.part == 0U);
         assert(rejection.width == 3U && rejection.height == 1U);
         assert(rejection.rangeRetained);
     }
 
     // Synthetic uniform surface with a stamp, auxiliary intensity, null sensor
-    // codes and calibration. The adapter must keep every field and store the
-    // samples once into the managed context.
+    // codes and calibration. The adapter keeps stored 16-bit samples and double calibration.
     {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet dataSet;
@@ -1211,15 +1389,15 @@ int main(int argc, char** argv)
         auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
         GoGdpMsgTests::setUniformSurface(*surface, 3, 2,
             {0.5, 0.25, 2.0}, {10.0, 20.0, -1.0},
-            {1, 2, gocator_range::kNullSample, 4, gocator_range::kNullSample, 6},
+            {1, 2, kNullSample, 4, kNullSample, 6},
             {10, 20, 30, 40, 50, 60});
         dataSet.Add(surface);
         const auto converted = convertFrame(adapter, dataSet, storage);
         assert(converted.has_value());
         expectCalibratedSurface(*converted);
         assert(storage.calls == 1U && storage.reserveCalls == 1U && storage.usedBytes == storage.requestedBytes);
-        const auto* samples = reinterpret_cast<const std::byte*>(
-            converted->ranges().front().payload.zValues.data());
+        const auto& source = converted->sourceComponents().front().payload;
+        const auto* const samples = reinterpret_cast<const std::byte*>(source.partBytes.front().data());
         assert(samples >= storage.lastBackingBase && samples < storage.lastBackingBase + storage.usedBytes);
     }
 
@@ -1237,8 +1415,12 @@ int main(int argc, char** argv)
             dataSet.Add(surface);
             const auto frame = convertFrameWithRejection(adapter, dataSet, storage, rejection);
             assert(frame && frame->ranges().size() == 1U);
-            assert(rejection.reason == Rejection::InvalidLayout);
-            expectArray(frame->ranges().front().payload.zValues, {1.0F, 3.0F}, "narrowed surface Z");
+            assert(rejection.reason == RangeReason::InvalidLayout);
+            assert(frame->ranges().front().payload.width == 1);
+            expectStored(*frame, frame->ranges().front().payload.z.samples, 1, 2,
+                {1.0, 3.0}, "narrowed surface stored Z");
+            expectPhysical(*frame, frame->ranges().front().payload.z, 1, 2,
+                {1.0, 3.0}, "narrowed surface physical Z");
             ++expectedCalls;
         }
         {
@@ -1250,8 +1432,13 @@ int main(int argc, char** argv)
             dataSet.Add(cloud);
             const auto frame = convertFrameWithRejection(adapter, dataSet, storage, rejection);
             assert(frame && frame->ranges().size() == 1U);
-            assert(rejection.reason == Rejection::TruncatedData);
-            expectMask(frame->ranges().front().payload.validMask, {1U, 1U, 0U});
+            assert(rejection.reason == RangeReason::TruncatedData);
+            const RangeFrame& range = frame->ranges().front().payload;
+            expectStored(*frame, range.x.samples, 3, 1, {1.0, 4.0, std::nullopt}, "cloud stored X");
+            expectStored(*frame, range.y.samples, 3, 1, {2.0, 5.0, std::nullopt}, "cloud stored Y");
+            expectStored(*frame, range.z.samples, 3, 1, {3.0, 6.0, std::nullopt}, "cloud stored Z");
+            expectPhysical(*frame, range.x, 3, 1, {1.0, 4.0, std::nullopt}, "cloud physical X");
+            expectPhysical(*frame, range.z, 3, 1, {3.0, 6.0, std::nullopt}, "cloud physical Z");
             ++expectedCalls;
         }
         {
@@ -1263,9 +1450,12 @@ int main(int argc, char** argv)
             dataSet.Add(profile);
             const auto frame = convertFrameWithRejection(adapter, dataSet, storage, rejection);
             assert(frame && frame->ranges().size() == 1U);
-            assert(rejection.reason == Rejection::TruncatedData);
+            assert(rejection.reason == RangeReason::TruncatedData);
             assert(frame->ranges().front().payload.width == 4);
-            expectMask(frame->ranges().front().payload.validMask, {1U, 1U, 0U, 0U});
+            expectStored(*frame, frame->ranges().front().payload.z.samples, 4, 1,
+                {1.0, 2.0, std::nullopt, std::nullopt}, "short profile stored Z");
+            expectPhysical(*frame, frame->ranges().front().payload.z, 4, 1,
+                {1.0, 2.0, std::nullopt, std::nullopt}, "short profile physical Z");
             ++expectedCalls;
         }
         {
@@ -1277,15 +1467,19 @@ int main(int argc, char** argv)
             dataSet.Add(profile);
             const auto frame = convertFrameWithRejection(adapter, dataSet, storage, rejection);
             assert(frame && frame->ranges().size() == 1U);
-            assert(rejection.reason == Rejection::TruncatedData);
-            expectMask(frame->ranges().front().payload.validMask, {1U, 1U, 0U, 0U});
+            assert(rejection.reason == RangeReason::TruncatedData);
+            const RangeFrame& range = frame->ranges().front().payload;
+            expectStored(*frame, range.x.samples, 4, 1, {1.0, 3.0, std::nullopt, std::nullopt}, "short cloud X");
+            expectStored(*frame, range.z.samples, 4, 1, {2.0, 4.0, std::nullopt, std::nullopt}, "short cloud Z");
+            expectPhysical(*frame, range.y, 4, 1, {0.0, 0.0, 0.0, 0.0}, "short cloud Y");
+            assert(frame->ranges().front().descriptor.derivedFromSources.size() == 1U);
             ++expectedCalls;
         }
         {
             GoPxLSdk::GoDataSet dataSet;
             dataSet.Add(std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>());
             assert(!convertFrameWithRejection(adapter, dataSet, storage, rejection));
-            assert(rejection.reason == Rejection::InvalidDimensions);
+            assert(rejection.reason == RangeReason::InvalidDimensions);
         }
         assert(storage.calls == expectedCalls);
     }
@@ -1296,11 +1490,13 @@ int main(int argc, char** argv)
         GoGdpMsgTests::setUniformSurface(*surface, 1, 2,
             {1.0, 1.0, 1.0}, {0.0, 0.0, 0.0}, {1, 2}, {10, 20, 30, 40}, 2, 2);
         dataSet.Add(surface);
-        // A differently sized intensity grid is fitted to the range grid and counted.
+        // A differently sized intensity grid keeps the range grid and reads its first column.
         const auto frame = convertFrameWithRejection(adapter, dataSet, localSource, rejection);
         assert(frame && frame->ranges().size() == 1U);
-        assert(rejection.reason == Rejection::InvalidLayout);
-        expectArray(frame->ranges().front().payload.intensity, {10.0F, 30.0F}, "fitted intensity");
+        assert(rejection.reason == RangeReason::InvalidLayout);
+        const RangeFrame& range = frame->ranges().front().payload;
+        expectStored(*frame, range.intensity.samples, 1, 2, {10.0, 30.0}, "fitted intensity stored");
+        expectPhysical(*frame, range.intensity, 1, 2, {10.0, 30.0}, "fitted intensity physical");
     }
 
     {
@@ -1309,7 +1505,7 @@ int main(int argc, char** argv)
         auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
         GoGdpMsgTests::setUniformSurface(*surface, 3, 2,
             {0.5, 0.25, 2.0}, {10.0, 20.0, -1.0},
-            {1, 2, gocator_range::kNullSample, 4, gocator_range::kNullSample, 6},
+            {1, 2, kNullSample, 4, kNullSample, 6},
             {10, 20, 30, 40, 50, 60});
         dataSet.Add(surface);
         const auto converted = convertFrame(adapter, dataSet, localSource);
@@ -1317,46 +1513,21 @@ int main(int argc, char** argv)
         expectCalibratedSurface(*converted);
     }
 
-    // Uniform surface/profile conversion: null sensor codes stay zero and set
-    // the mask; valid codes keep the adapter's resolution/offset math.
+    // Calibration keeps double precision rather than converting stored codes through float.
     {
-        graphics_frame_detail::GraphicsRangeFrameLayout layout;
-        layout.width = 2;
-        layout.height = 2;
-        layout.channels.validMask = true;
-        const auto plan = graphics_frame_detail::planGraphicsRangeWrite(layout);
-        assert(plan.hasValue());
-        TrackedContextSource storage;
-        GraphicsFrameBuilder builder(storage);
-        auto range = builder.addRange("range", 2, 2, GraphicsRangeChannel::ValidMask);
-        float* const z = range.z();
-        std::uint8_t* const mask = range.validMask();
-        assert(z != nullptr && mask != nullptr);
-        assert(storage.calls == 1U && storage.reserveCalls == 1U);
-        assert(storage.usedBytes == plan.value().totalBytes);
-
-        const std::int16_t samples[] = {1, 2, gocator_range::kNullSample, 4};
-        assert(gocator_range::scalarHasInvalid(samples, 4));
-        gocator_range::writeScalarZ(samples, 4, 0.5, -1.0, z, mask);
-        assert(z[0] == -0.5F);
-        assert(z[1] == 0.0F);
-        assert(z[2] == 0.0F);
-        assert(z[3] == 1.0F);
-        assert(mask[0] == 1U);
-        assert(mask[1] == 1U);
-        assert(mask[2] == 0U);
-        assert(mask[3] == 1U);
-        auto published = builder.publish();
-        assert(published.hasValue());
-        const RangeFrame& frame = published.value().ranges().front().payload;
-        assert(frame.isValid());
-        assert(frame.zValues.data() == reinterpret_cast<const float*>(storage.lastBackingBase));
-        assert(frame.validMask.data() != nullptr);
-        assert(frame.intensity.size() == 0U);
+        GoPxLSdk::GoDataSet dataSet;
+        auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
+        GoGdpMsgTests::setUniformSurface(*surface, 2, 1,
+            {0.1, 0.2, 0.3}, {100.1, 200.2, 300.3}, {1, 3}, {});
+        dataSet.Add(surface);
+        const auto converted = convertFrame(adapter, dataSet, localSource);
+        assert(converted.has_value());
+        const RangeFrame& range = converted->ranges().front().payload;
+        expectPhysical(*converted, range.z, 2, 1,
+            {1.0 * 0.3 + 300.3, 3.0 * 0.3 + 300.3}, "double precision physical Z");
     }
 
-    // Surface point cloud conversion keeps per-axis calibration and clears the
-    // whole tuple when any component is null.
+    // Surface point cloud keeps per-axis calibration and null codes on the field channels.
     {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet dataSet;
@@ -1364,23 +1535,41 @@ int main(int argc, char** argv)
         auto surface = std::make_shared<GoPxLSdk::GoGdpSurfacePointCloud>();
         GoGdpMsgTests::setSurfacePointCloud(*surface, 2, 1,
             {0.5, 0.25, 2.0}, {10.0, 20.0, -1.0},
-            {{2, 3, 4}, {gocator_range::kNullSample, 1, 2}},
+            {{2, 3, 4}, {kNullSample, 1, 2}},
             {7, 8});
         dataSet.Add(surface);
         const auto converted = convertFrame(adapter, dataSet, storage);
         assert(converted.has_value());
         const RangeFrame& frame = converted->ranges().front().payload;
         expectRange(frame, 2, 1, RangeFrameXYCoordinateMode::ExplicitXY, 1.0, 1.0, 0.0, 0.0);
-        expectArray(frame.xValues, {11.0F, 0.0F}, "surface X");
-        expectArray(frame.yValues, {20.75F, 0.0F}, "surface Y");
-        expectArray(frame.zValues, {7.0F, 0.0F}, "surface Z");
-        expectMask(frame.validMask, {1U, 0U});
-        expectArray(frame.intensity, {7.0F, 8.0F}, "surface intensity");
+        assert(frame.x.scale == 0.5 && frame.x.offset == 10.0);
+        assert(frame.y.scale == 0.25 && frame.y.offset == 20.0);
+        assert(frame.z.scale == 2.0 && frame.z.offset == -1.0);
+        assert(frame.x.invalidValue && *frame.x.invalidValue == -32768.0
+            && frame.y.invalidValue && *frame.y.invalidValue == -32768.0
+            && frame.z.invalidValue && *frame.z.invalidValue == -32768.0);
+        expectStored(*converted, frame.x.samples, 2, 1, {2.0, -32768.0}, "surface stored X");
+        expectStored(*converted, frame.y.samples, 2, 1, {3.0, 1.0}, "surface stored Y");
+        expectStored(*converted, frame.z.samples, 2, 1, {4.0, 2.0}, "surface stored Z");
+        expectPhysical(*converted, frame.x, 2, 1, {11.0, std::nullopt}, "surface physical X");
+        expectPhysical(*converted, frame.y, 2, 1, {20.75, 20.25}, "surface physical Y");
+        expectPhysical(*converted, frame.z, 2, 1, {7.0, 3.0}, "surface physical Z");
+        expectStored(*converted, frame.intensity.samples, 2, 1, {7.0, 8.0}, "surface intensity stored");
+        expectPhysical(*converted, frame.intensity, 2, 1, {7.0, 8.0}, "surface intensity physical");
         assert(frame.frameId == "7");
+        assert(converted->ranges().front().descriptor.derivedFromSources.empty());
         assert(storage.calls == 1U && storage.usedBytes == storage.requestedBytes);
+        assert(converted->sourceComponents().front().payload.layout.parts.size() == 2U);
+        const auto sourceChannels = graphicsChannelLayout(
+            converted->sourceComponents().front().payload.layout);
+        assert(sourceChannels.problem == nullptr && sourceChannels.channels.size() == 4U);
+        assert(sourceChannels.channels[0].role == GraphicsChannelRole::CoordinateA);
+        assert(sourceChannels.channels[1].role == GraphicsChannelRole::CoordinateB);
+        assert(sourceChannels.channels[2].role == GraphicsChannelRole::CoordinateC);
+        assert(sourceChannels.channels[3].role == GraphicsChannelRole::Intensity);
     }
 
-    // Profile point clouds map the second sample to Z and zero the Y channel.
+    // Profile point clouds map the first sample to X, the second to Z and compute Y as zero.
     {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet dataSet;
@@ -1388,21 +1577,33 @@ int main(int argc, char** argv)
         auto profile = std::make_shared<GoPxLSdk::GoGdpProfilePointCloud>();
         GoGdpMsgTests::setProfilePointCloud(*profile, 2,
             {2.0, 0.0, 0.5}, {10.0, 0.0, -1.0},
-            {{1, 2}, {gocator_range::kNullSample, 3}},
+            {{1, 2}, {kNullSample, 3}},
             {5, 9});
         dataSet.Add(profile);
         const auto converted = convertFrame(adapter, dataSet, storage);
         assert(converted.has_value());
         const RangeFrame& frame = converted->ranges().front().payload;
         expectRange(frame, 2, 1, RangeFrameXYCoordinateMode::ExplicitXY, 1.0, 1.0, 0.0, 0.0);
-        expectArray(frame.xValues, {12.0F, 0.0F}, "profile X");
-        expectArray(frame.yValues, {0.0F, 0.0F}, "profile Y");
-        expectArray(frame.zValues, {0.0F, 0.0F}, "profile Z");
-        expectMask(frame.validMask, {1U, 0U});
-        expectArray(frame.intensity, {5.0F, 9.0F}, "profile cloud intensity");
-        assert(frame.intensityBits == 8U);
+        expectStored(*converted, frame.x.samples, 2, 1, {1.0, -32768.0}, "profile stored X");
+        expectStored(*converted, frame.z.samples, 2, 1, {2.0, 3.0}, "profile stored Z");
+        expectStored(*converted, frame.y.samples, 2, 1, {0.0, 0.0}, "profile computed Y");
+        expectPhysical(*converted, frame.x, 2, 1, {12.0, std::nullopt}, "profile physical X");
+        expectPhysical(*converted, frame.z, 2, 1, {0.0, 0.5}, "profile physical Z");
+        expectPhysical(*converted, frame.y, 2, 1, {0.0, 0.0}, "profile physical Y");
+        expectStored(*converted, frame.intensity.samples, 2, 1, {5.0, 9.0}, "profile intensity stored");
+        expectPhysical(*converted, frame.intensity, 2, 1, {5.0, 9.0}, "profile intensity physical");
+        assert(frame.intensityField.bitsPerSample == 8U);
         assert(frame.frameId == "77");
+        assert(converted->ranges().front().descriptor.derivedFromSources.size() == 1U);
+        assert(converted->ranges().front().descriptor.derivedFromSources.front().sourceComponentId
+            == "gdp-original-1");
         assert(storage.calls == 1U && storage.usedBytes == storage.requestedBytes);
+        const auto sourceChannels = graphicsChannelLayout(
+            converted->sourceComponents().front().payload.layout);
+        assert(sourceChannels.problem == nullptr && sourceChannels.channels.size() == 3U);
+        assert(sourceChannels.channels[0].role == GraphicsChannelRole::CoordinateA);
+        assert(sourceChannels.channels[1].role == GraphicsChannelRole::CoordinateC);
+        assert(sourceChannels.channels[2].role == GraphicsChannelRole::Intensity);
     }
 
     // Uniform profiles use a single row, eight-bit intensity and the dataset id
@@ -1414,21 +1615,26 @@ int main(int argc, char** argv)
         GoGdpMsgTests::setDataSetId(*profile, 9U);
         GoGdpMsgTests::setUniformProfile(*profile, 3,
             {0.0, 0.0, 0.5}, {0.0, 0.0, -1.0},
-            {5, gocator_range::kNullSample, 7},
+            {5, kNullSample, 7},
             {1, 2, 3});
         dataSet.Add(profile);
         const auto converted = convertFrame(adapter, dataSet, storage);
         assert(converted.has_value());
         const RangeFrame& frame = converted->ranges().front().payload;
         expectRange(frame, 3, 1, RangeFrameXYCoordinateMode::PixelGrid, 1.0, 1.0, 0.0, 0.0);
-        expectArray(frame.zValues, {1.5F, 0.0F, 2.5F}, "profile Z");
-        expectMask(frame.validMask, {1U, 0U, 1U});
-        expectArray(frame.intensity, {1.0F, 2.0F, 3.0F}, "profile intensity");
-        assert(frame.intensityBits == 8U);
+        expectStored(*converted, frame.z.samples, 3, 1, {5.0, -32768.0, 7.0}, "profile uniform stored Z");
+        expectPhysical(*converted, frame.z, 3, 1, {1.5, std::nullopt, 2.5}, "profile uniform physical Z");
+        expectStored(*converted, frame.intensity.samples, 3, 1, {1.0, 2.0, 3.0}, "profile uniform stored intensity");
+        expectPhysical(*converted, frame.intensity, 3, 1, {1.0, 2.0, 3.0}, "profile uniform physical intensity");
         assert(frame.intensityField.bitsPerSample == 8U);
         assert(frame.frameId == "9");
         assert(!converted->metadata().frameIndex); // The message has no stamp.
         assert(storage.calls == 1U && storage.usedBytes == storage.requestedBytes);
+        const auto sourceChannels = graphicsChannelLayout(
+            converted->sourceComponents().front().payload.layout);
+        assert(sourceChannels.problem == nullptr && sourceChannels.channels.size() == 2U);
+        assert(sourceChannels.channels[1].type == GraphicsSampleType::Unsigned
+            && sourceChannels.channels[1].bits == 8U);
     }
 
     // Uniform X/Y are physical only with the distances of the message. A profile needs X alone,
@@ -1468,15 +1674,14 @@ int main(int argc, char** argv)
             dataSet, refusing, rejection, nullptr, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
         assert(storageError == GraphicsFrameError::NoReadyCredit);
-        assert(rejection.reason == Rejection::StorageRefused);
+        assert(rejection.reason == RangeReason::StorageRefused);
         assert(rejection.part == 1U);
         assert(!rejection.rangeRetained);
         assert(refusing.liveAllocations() == 0U);
     }
 
-    // Image + range across all four codecs share one builder/allocation with exact planned footprint.
+    // Image + range across all four codecs share one builder allocation with exact planned footprint.
     {
-
         const auto checkImagePlusRange = [&](GoPxLSdk::GoDataSet& dataSet, auto&& verify) {
             TrackedContextSource storage;
             {
@@ -1486,13 +1691,19 @@ int main(int argc, char** argv)
                 assert(converted && converted->images().size() == 1U && converted->ranges().size() == 1U);
                 assert(storage.calls == 1U && storage.reserveCalls == 1U);
                 assert(storage.usedBytes == storage.requestedBytes);
-                const auto& planned = converted->ranges().front();
-                const auto& plannedImage = converted->images().front();
-                assert(plannedImage.payload.pixels.allocation().get()
-                    == planned.payload.zValues.allocation().get());
-                assert(plannedImage.payload.pixels.allocation()->state() == GraphicsAllocationState::Published);
-                assert(rejection.reason == Rejection::None && rejection.rangeRetained && rejection.imageRetained);
-                assert(imageRejection.reason == GraphicsImageFailure::None);
+                auto imageSource = converted->sourceComponents()[0U];
+                auto rangeSource = converted->sourceComponents()[1U];
+                for (const auto& component : converted->sourceComponents()) {
+                    if (component.descriptor.id == converted->images().front().payload.channels[0].componentId)
+                        imageSource = component;
+                    if (component.descriptor.id == converted->ranges().front().payload.z.samples.componentId)
+                        rangeSource = component;
+                }
+                assert(imageSource.payload.partBytes.front().allocation().get()
+                    == rangeSource.payload.partBytes.front().allocation().get());
+                assert(imageSource.payload.partBytes.front().allocation()->state() == GraphicsAllocationState::Published);
+                assert(rejection.reason == RangeReason::None && rejection.rangeRetained && rejection.imageRetained);
+                assert(imageRejection.reason == ImageReason::None);
                 verify(*converted);
             }
             assert(storage.liveAllocations() == 0U);
@@ -1509,11 +1720,12 @@ int main(int argc, char** argv)
             auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
             GoGdpMsgTests::setUniformSurface(*surface, 3, 2,
                 {0.5, 0.25, 2.0}, {10.0, 20.0, -1.0},
-                {1, 2, gocator_range::kNullSample, 4, gocator_range::kNullSample, 6},
+                {1, 2, kNullSample, 4, kNullSample, 6},
                 {10, 20, 30, 40, 50, 60});
             dataSet.Add(surface);
             checkImagePlusRange(dataSet, [](const GraphicsFrame& converted) {
-                assert(converted.images().front().payload.data()[3] == 255U);
+                expectStored(converted, converted.images().front().payload.channels[0], 2, 2,
+                    {0.0, 64.0, 128.0, 255.0}, "img+surface stored pixel");
                 expectCalibratedSurface(converted, true);
             });
         }
@@ -1529,11 +1741,14 @@ int main(int argc, char** argv)
             auto cloud = std::make_shared<GoPxLSdk::GoGdpSurfacePointCloud>();
             GoGdpMsgTests::setSurfacePointCloud(*cloud, 2, 1,
                 {0.5, 0.25, 2.0}, {10.0, 20.0, -1.0},
-                {{2, 3, 4}, {gocator_range::kNullSample, 1, 2}});
+                {{2, 3, 4}, {kNullSample, 1, 2}});
             dataSet.Add(cloud);
             checkImagePlusRange(dataSet, [](const GraphicsFrame& converted) {
-                assert(converted.images().front().payload.data()[0] == 99U);
-                expectArray(converted.ranges().front().payload.xValues, {11.0F, 0.0F}, "img+cloud X");
+                expectStored(converted, converted.images().front().payload.channels[0], 1, 1,
+                    {99.0}, "img+cloud stored pixel");
+                const RangeFrame& range = converted.ranges().front().payload;
+                expectPhysical(converted, range.x, 2, 1, {11.0, std::nullopt}, "img+cloud physical X");
+                expectPhysical(converted, range.z, 2, 1, {7.0, 3.0}, "img+cloud physical Z");
             });
         }
 
@@ -1551,7 +1766,8 @@ int main(int argc, char** argv)
                 {5, 7}, {10, 20});
             dataSet.Add(profile);
             checkImagePlusRange(dataSet, [](const GraphicsFrame& converted) {
-                expectArray(converted.ranges().front().payload.zValues, {1.5F, 2.5F}, "img+profile Z");
+                expectPhysical(converted, converted.ranges().front().payload.z, 2, 1,
+                    {1.5, 2.5}, "img+profile physical Z");
             });
         }
 
@@ -1569,13 +1785,15 @@ int main(int argc, char** argv)
                 {{1, 2}, {3, 4}});
             dataSet.Add(profile);
             checkImagePlusRange(dataSet, [](const GraphicsFrame& converted) {
-                expectArray(converted.ranges().front().payload.xValues, {12.0F, 16.0F}, "img+pcloud X");
-                expectArray(converted.ranges().front().payload.yValues, {0.0F, 0.0F}, "img+pcloud Y");
+                const RangeFrame& range = converted.ranges().front().payload;
+                expectPhysical(converted, range.x, 2, 1, {12.0, 16.0}, "img+pcloud physical X");
+                expectPhysical(converted, range.y, 2, 1, {0.0, 0.0}, "img+pcloud physical Y");
+                expectPhysical(converted, range.z, 2, 1, {0.0, 1.0}, "img+pcloud physical Z");
             });
         }
     }
 
-    // A narrow image is fitted and published beside the range, and still reported.
+    // A narrow image keeps its original source bytes beside the range, and is still reported.
     {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet dataSet;
@@ -1590,11 +1808,12 @@ int main(int argc, char** argv)
         GocatorImageRejection imageRejection;
         const auto converted = convertFrameWithRejection(adapter,
             dataSet, storage, rejection, &imageRejection);
-        assert(converted && converted->images().size() == 1U && converted->ranges().size() == 1U);
+        assert(converted && converted->images().empty() && converted->ranges().size() == 1U);
         assert(storage.calls == 1U && storage.reserveCalls == 1U
             && storage.usedBytes == storage.requestedBytes);
-        assert(imageRejection.reason == GraphicsImageFailure::StrideBelowMinimum);
-        assert(rejection.rangeRetained && rejection.imageRetained);
+        assert(imageRejection.reason == ImageReason::StrideBelowMinimum && !imageRejection.imageRetained);
+        assert(rejection.rangeRetained && !rejection.imageRetained);
+        assert(converted->sourceComponents().size() == 2U);
     }
 
     // A refused context for a range plus image frame drops the whole frame before any reserve.
@@ -1612,7 +1831,7 @@ int main(int argc, char** argv)
         dataSet.Add(surface);
         assert(!convertFrameWithRejection(adapter, dataSet, refusing, rejection).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
-        assert(rejection.reason == Rejection::StorageRefused);
+        assert(rejection.reason == RangeReason::StorageRefused);
         assert(!rejection.rangeRetained && !rejection.imageRetained);
         assert(refusing.liveAllocations() == 0U);
     }
@@ -1635,30 +1854,28 @@ int main(int argc, char** argv)
             dataSet, shortBudget, rejection, nullptr, &storageError).has_value());
         assert(shortBudget.calls == 1U && shortBudget.reserveCalls == 1U);
         assert(storageError == GraphicsFrameError::Capacity);
-        assert(rejection.reason == Rejection::StorageRefused);
+        assert(rejection.reason == RangeReason::StorageRefused);
         assert(!rejection.frameRetained && !rejection.imageRetained && !rejection.rangeRetained);
         assert(shortBudget.liveAllocations() == 0U);
     }
 
-    // All-valid input omits the mask, matching the previous clear-on-valid rule.
+    // All-valid input uses the null code as the invalid value and needs no validity channel.
     {
-        const std::int16_t samples[] = {5, 6};
-        assert(!gocator_range::scalarHasInvalid(samples, 2));
-        GraphicsFrameBuilder builder;
-        auto range = builder.addRange("range", 2, 1);
-        float* const z = range.z();
-        assert(z != nullptr);
-        gocator_range::writeScalarZ(samples, 2, 1.0, 0.0, z, nullptr);
-        auto published = builder.publish();
-        assert(published.hasValue());
-        const RangeFrame& frame = published.value().ranges().front().payload;
-        assert(frame.validMask.size() == 0U);
-        assert(frame.zValues[0] == 5.0F);
-        assert(frame.zValues[1] == 6.0F);
+        GoPxLSdk::GoDataSet dataSet;
+        auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
+        GoGdpMsgTests::setUniformSurface(*surface, 2, 1,
+            {1.0, 1.0, 1.0}, {0.0, 0.0, 0.0}, {5, 6}, {});
+        dataSet.Add(surface);
+        const auto converted = convertFrame(adapter, dataSet, localSource);
+        assert(converted);
+        const RangeFrame& range = converted->ranges().front().payload;
+        assert(!range.z.validity);
+        assert(range.z.invalidValue && *range.z.invalidValue == -32768.0);
+        expectStored(*converted, range.z.samples, 2, 1, {5.0, 6.0}, "all-valid stored Z");
+        expectPhysical(*converted, range.z, 2, 1, {5.0, 6.0}, "all-valid physical Z");
     }
 
-    // Short image buffer: planned at the declared size, the bytes that exist are copied, the rest is
-    // zero-filled (the test storage is poisoned), and the shortfall is counted.
+    // Short image buffer: the declared size stays, readable bytes are kept, and missing rows are invalid.
     {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet dataSet;
@@ -1673,18 +1890,21 @@ int main(int argc, char** argv)
             dataSet, storage, rejection, &evidence, nullptr, &anomalies);
         assert(frame && frame->images().size() == 1U);
         const auto& fitted = frame->images().front().payload;
-        assert(fitted.width == 2 && fitted.height == 3 && fitted.stride == 2 && fitted.pixels.size() == 6U);
-        const std::uint8_t expected[] = {1, 2, 3, 4, 0, 0};
-        for (std::size_t index = 0; index < 6U; ++index) assert(fitted.data()[index] == expected[index]);
-        assert(evidence.reason == GraphicsImageFailure::TruncatedBytes);
+        assert(fitted.width == 2 && fitted.height == 3);
+        const auto& source = frame->sourceComponents().front().payload;
+        assert(source.partBytes.front().size() == 4U);
+        const std::uint8_t expectedBytes[] = {1, 2, 3, 4};
+        assert(std::memcmp(source.partBytes.front().data(), expectedBytes, sizeof(expectedBytes)) == 0);
+        expectStored(*frame, fitted.channels[0], 2, 3,
+            {1.0, 2.0, 3.0, 4.0, std::nullopt, std::nullopt}, "short image stored");
+        assert(evidence.reason == ImageReason::TruncatedBytes);
         assert(evidence.readableBytes == 4U && evidence.requiredBytes == 6U && evidence.imageRetained);
         assert(anomalies.imageCount == 1U && anomalies.rangeCount == 1U
-            && anomalies.ranges[0].reason == Rejection::MissingRange);
-        assert(storage.requestedBytes == 10U && storage.usedBytes == 10U);
+            && anomalies.ranges[0].reason == RangeReason::MissingRange);
+        assert(storage.requestedBytes == 4U && storage.usedBytes == 4U);
     }
 
-    // A short sample array is planned at its declared size: the samples that exist convert, the rest
-    // is zero and marked invalid.
+    // A short sample array keeps its declared size: existing samples stay, the rest are missing.
     {
         TrackedContextSource storage;
         GoPxLSdk::GoDataSet dataSet;
@@ -1699,9 +1919,11 @@ int main(int argc, char** argv)
         assert(frame && frame->ranges().size() == 1U);
         const RangeFrame& fitted = frame->ranges().front().payload;
         assert(fitted.width == 4 && fitted.height == 1);
-        expectArray(fitted.zValues, {5.0F, 6.0F, 0.0F, 0.0F}, "short profile Z");
-        expectMask(fitted.validMask, {1U, 1U, 0U, 0U});
-        assert(anomalies.rangeCount == 1U && anomalies.ranges[0].reason == Rejection::TruncatedData);
+        expectStored(*frame, fitted.z.samples, 4, 1,
+            {5.0, 6.0, std::nullopt, std::nullopt}, "short profile stored Z");
+        expectPhysical(*frame, fitted.z, 4, 1,
+            {5.0, 6.0, std::nullopt, std::nullopt}, "short profile physical Z");
+        assert(anomalies.rangeCount == 1U && anomalies.ranges[0].reason == RangeReason::TruncatedData);
         assert(anomalies.ranges[0].frameRetained && anomalies.ranges[0].rangeRetained);
     }
 
@@ -1719,8 +1941,11 @@ int main(int argc, char** argv)
             dataSet, storage, rejection, nullptr, nullptr, &anomalies);
         assert(frame && frame->ranges().size() == 1U);
         assert(frame->ranges().front().payload.width == 2 && frame->ranges().front().payload.height == 1);
-        expectArray(frame->ranges().front().payload.zValues, {7.0F, 8.0F}, "array-sized surface Z");
-        assert(anomalies.rangeCount == 1U && anomalies.ranges[0].reason == Rejection::InvalidDimensions);
+        expectStored(*frame, frame->ranges().front().payload.z.samples, 2, 1,
+            {7.0, 8.0}, "array-sized surface stored Z");
+        expectPhysical(*frame, frame->ranges().front().payload.z, 2, 1,
+            {7.0, 8.0}, "array-sized surface physical Z");
+        assert(anomalies.rangeCount == 1U && anomalies.ranges[0].reason == RangeReason::InvalidDimensions);
     }
 
     // Unsupported range sample types preserve original source bytes without inventing an image.
@@ -1733,10 +1958,13 @@ int main(int argc, char** argv)
         GocatorFrameAnomalies anomalies;
         const auto frame = convertFrameWithRejection(adapter,
             dataSet, storage, rejection, nullptr, nullptr, &anomalies);
-        assert(frame && frame->ranges().empty() && frame->images().empty() && frame->sourceComponents().size() == 1U);
+        assert(frame && frame->ranges().empty() && frame->images().empty()
+            && frame->sourceComponents().size() == 1U);
         const auto& raw = frame->sourceComponents().front().payload.partBytes.front();
         assert(raw.size() == 8U && raw[0] == 100U && raw[4] == 200U);
-        assert(rejection.reason == Rejection::UnsupportedFormat && rejection.frameRetained && !rejection.imageRetained);
+        assert(!frame->sourceComponents().front().payload.layout.channels.size());
+        assert(rejection.reason == RangeReason::UnsupportedFormat
+            && rejection.frameRetained && !rejection.imageRetained);
         assert(anomalies.rangeCount == 1U);
     }
 
@@ -1760,13 +1988,13 @@ int main(int argc, char** argv)
         const auto frame = convertFrameWithRejection(adapter,
             dataSet, storage, rejection, &imageEvidence, nullptr, &anomalies);
         assert(frame && frame->images().size() == 1U && frame->ranges().size() == 1U);
-        assert(frame->images().front().payload.data()[0] == 9U);
+        expectStored(*frame, frame->images().front().payload.channels[0], 1, 1, {9.0}, "bad-part image pixel");
         assert(anomalies.imageCount == 2U);
-        assert(anomalies.images[0].reason == GraphicsImageFailure::InvalidDimensions);
-        assert(anomalies.images[1].reason == GraphicsImageFailure::MissingBytes);
+        assert(anomalies.images[0].reason == ImageReason::InvalidDimensions);
+        assert(anomalies.images[1].reason == ImageReason::MissingBytes);
         assert(anomalies.rangeCount == 2U);
-        assert(anomalies.ranges[0].reason == Rejection::InvalidDimensions && anomalies.ranges[0].part == 3U);
-        assert(anomalies.ranges[1].reason == Rejection::MissingData && anomalies.ranges[1].partCount == 5U);
+        assert(anomalies.ranges[0].reason == RangeReason::InvalidDimensions && anomalies.ranges[0].part == 3U);
+        assert(anomalies.ranges[1].reason == RangeReason::MissingData && anomalies.ranges[1].partCount == 5U);
         assert(anomalies.ranges[1].frameRetained && anomalies.ranges[1].imageRetained
             && anomalies.ranges[1].rangeRetained);
     }
@@ -1791,18 +2019,17 @@ int main(int argc, char** argv)
         for (const auto& resource : frame->sourceComponents()) lastId = resource.descriptor.id;
         assert(lastId == "gdp-original-7");
         assert(anomalies.imageCount == GocatorFrameAnomalies::capacity);
-        const auto overflowOf = [&](const GraphicsImageFailure reason) {
+        const auto overflowOf = [&](const ImageReason reason) {
             return anomalies.imageOverflowByReason[static_cast<std::size_t>(reason)];
         };
-        assert(overflowOf(GraphicsImageFailure::UnsupportedFormat) == 2U);
-        assert(overflowOf(GraphicsImageFailure::ExtentOverflow) == 2U);
+        assert(overflowOf(ImageReason::UnsupportedFormat) == 2U);
+        assert(overflowOf(ImageReason::ExtentOverflow) == 2U);
     }
 
     // Capture facts distinguish the sensor stamp frame index and timestamp from the GDP dataset
     // identifier and the controller delivery sequence. Absent facts stay absent and valid zero
     // values remain present.
     {
-
         GoPxLSdk::GoDataSet stamped;
         stamped.Add(stamp(42, 987654321));
         auto stampedImage = std::make_shared<GoPxLSdk::GoGdpImage>();
