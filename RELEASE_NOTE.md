@@ -2,6 +2,8 @@
 
 - Deliver the original samples of each message and let images, Ranges and points refer to them. Heights and points keep their 16-bit codes, with resolution and offset as calibration in double precision, and the null code -32768 is invalid. Samples that did not arrive are invalid instead of zero. An array whose rows lie closer together than its width needs, and a 4:2:2 image with an odd width, keep only their original.
 
+- Mark a message with fewer samples than it declares, and the image or Range that shows it, in the capture information (`incomplete`, `receivedBytes`, `expectedBytes`), as the other plugins do. The frame is still shown.
+
 - Give each frame the number of its stamp instead of a number counted by Playground.
 
 - A uniform profile or surface whose message gives no X/Y distance is now a pixel grid instead of claiming a pitch of 1 mm, and point clouds no longer repeat a scale and offset beside their X/Y samples.

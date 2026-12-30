@@ -242,6 +242,37 @@ void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& messag
         capture.attributes.setReal(GraphicsAttributeName::ExposureTime, exposure / 1000.0, "us");
 }
 
+/** Bytes that the arrays of a message must have for the size it declares, and how many of them arrived. */
+struct Delivery
+{
+    std::uint64_t received = 0;
+    std::uint64_t expected = 0;
+
+    /** Adds an array that was delivered. Without a declared @p height, or if the size is too large, its own size counts. */
+    void add(const SourceBytes& source, const std::size_t minimumRowBytes, const std::optional<int> height) noexcept
+    {
+        if (!source.valid()) return;
+        constexpr auto limit = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()) / 4U;
+        std::uint64_t rowBytes = (std::max)(source.rowBytes, minimumRowBytes);
+        std::uint64_t rows = height ? static_cast<std::uint64_t>(*height) : source.rows;
+        if (rowBytes > limit / rows) {
+            rowBytes = source.rowBytes;
+            rows = source.rows;
+        }
+        expected += rowBytes * rows;
+        received += (std::min)(static_cast<std::uint64_t>(source.bytes), source.rowBytes * rows);
+    }
+
+    /** Sets the attributes that the Plugin SDK defines for an incomplete frame, unless everything arrived. */
+    void mark(GraphicsCaptureInfo& capture) const
+    {
+        if (received >= expected) return;
+        capture.attributes.setBoolean("incomplete", true);
+        capture.attributes.setInteger("receivedBytes", static_cast<std::int64_t>(received), "B");
+        capture.attributes.setInteger("expectedBytes", static_cast<std::int64_t>(expected), "B");
+    }
+};
+
 /** The bundled GoGdpPixelFormat.h declares these numeric PFNC/GEV formats.
  * Keep unlisted IDs and legacy kPixelFormat IDs in the vendor namespace. */
 [[nodiscard]] std::optional<GraphicsFormatIdentity> reportedImageFormat(
@@ -413,6 +444,7 @@ struct ImagePlan
     std::size_t requiredBytes = 0;
     std::size_t arrayItemBytes = 0;
     bool rawOnly = true;
+    Delivery delivery;
     GraphicsSampleComponentLayout layout;
     GraphicsSamplePartSource partSource;
 };
@@ -514,6 +546,7 @@ struct ImagePlan
         plan.requiredBytes = source.rowBytes * source.rows;
         plan.arrayItemBytes = source.itemSize;
         plan.rawOnly = true;
+        plan.delivery.add(source, source.rowBytes, height);
         plan.layout = std::move(sourceLayout);
         plan.partSource = {source.data, source.bytes};
         return finish(std::move(plan));
@@ -596,6 +629,7 @@ struct ImagePlan
     plan.requiredBytes = stride * static_cast<std::size_t>(*height);
     plan.arrayItemBytes = source.itemSize;
     plan.rawOnly = channels.problem != nullptr;
+    plan.delivery.add(source, stride, height);
     plan.layout = std::move(sourceLayout);
     plan.partSource = {source.data, source.bytes};
     return finish(std::move(plan));
@@ -641,6 +675,8 @@ struct RangePartPlan
 {
     std::optional<RangeGeometry> range;
     RangeInput original;
+    /** The Range shares it with the original, whose arrays it refers to. */
+    Delivery delivery;
 };
 
 [[nodiscard]] RangePartPlan planRange(
@@ -648,6 +684,9 @@ struct RangePartPlan
 {
     RangePartPlan plan;
     plan.original = input;
+    for (const auto* const array : {&input.samples, &input.intensity})
+        plan.delivery.add(*array, static_cast<std::size_t>(input.declaredWidth.value_or(0)) * array->itemSize,
+                          input.declaredHeight);
     const auto note = [&](const RangeReason reason, const std::size_t width, const std::size_t height) {
         GocatorRangeRejection evidence;
         evidence.reason = reason;
@@ -1007,6 +1046,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             sourceId = "gdp-original-" + std::to_string(index);
             auto original = builder.addSourceComponent(sourceId, layout, inputs, "GDP range source", "primary");
             applyCapture(original.capture(), message, stamp, sensor);
+            plan.delivery.mark(original.capture());
             auto& attributes = original.capture().attributes;
             attributes.setText("gocator.dataSourceId", message.DataSourceId());
             attributes.setText("gocator.stampSourceId", message.StampSourceId());
@@ -1093,6 +1133,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         auto original = builder.addSourceComponent(sourceId, layout.layout, parts,
             "GDP image source", "primary");
         applyCapture(original.capture(), image, stamp, sensor);
+        layout.delivery.mark(original.capture());
         auto& attributes = original.capture().attributes;
         attributes.setText("gocator.dataSourceId", image.DataSourceId());
         attributes.setText("gocator.stampSourceId", image.StampSourceId());
@@ -1105,6 +1146,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         auto imageResource = builder.addImage(name.id, original, name.display, "primary");
         imageResource.descriptor().registration = GraphicsImageRegistration::Unregistered;
         applyCapture(imageResource.capture(), *part->message, stamp, sensor);
+        layout.delivery.mark(imageResource.capture());
     }
 
     const auto firstImagePart = [&]() -> const ImagePart* {
@@ -1212,6 +1254,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             computedY.emplace(range.addY<float>());
         }
         applyCapture(range.capture(), *part->message, stamp, sensor);
+        part->planned.delivery.mark(range.capture());
         if (geometry.computedY) {
             range.descriptor().derivedFromSources.push_back({part->sourceId, std::nullopt});
         }

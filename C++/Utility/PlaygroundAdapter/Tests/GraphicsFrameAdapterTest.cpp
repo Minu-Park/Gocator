@@ -521,6 +521,26 @@ namespace {
 
 using Expected = std::vector<std::optional<double>>;
 
+/** Expects the common marks of an incomplete frame on the original and on what shows it, or no marks without counts. */
+void expectIncomplete(const GraphicsFrame& frame, const std::int64_t received = 0, const std::int64_t expected = 0)
+{
+    const auto check = [&](const GraphicsCaptureInfo& capture) {
+        const auto* const mark = capture.attributes.find("incomplete");
+        const auto* const arrived = capture.attributes.find("receivedBytes");
+        const auto* const whole = capture.attributes.find("expectedBytes");
+        if (expected == 0) {
+            assert(!mark && !arrived && !whole);
+            return;
+        }
+        assert(mark && mark->type == GraphicsAttributeType::Boolean && mark->integer == 1);
+        assert(arrived && arrived->integer == received && arrived->unit == "B");
+        assert(whole && whole->integer == expected && whole->unit == "B");
+    };
+    check(frame.sourceComponents().front().descriptor.capture);
+    for (const auto& image : frame.images()) check(image.descriptor.capture);
+    for (const auto& range : frame.ranges()) check(range.descriptor.capture);
+}
+
 void expectStored(const GraphicsFrame& frame, const GraphicsChannelRef& channel,
                   const int width, const int height, const Expected& expected, const char* what)
 {
@@ -1871,6 +1891,7 @@ int main(int argc, char** argv)
         const RangeFrame& range = converted->ranges().front().payload;
         assert(!range.z.validity);
         assert(range.z.invalidValue && *range.z.invalidValue == -32768.0);
+        expectIncomplete(*converted);
         expectStored(*converted, range.z.samples, 2, 1, {5.0, 6.0}, "all-valid stored Z");
         expectPhysical(*converted, range.z, 2, 1, {5.0, 6.0}, "all-valid physical Z");
     }
@@ -1902,6 +1923,7 @@ int main(int argc, char** argv)
         assert(anomalies.imageCount == 1U && anomalies.rangeCount == 1U
             && anomalies.ranges[0].reason == RangeReason::MissingRange);
         assert(storage.requestedBytes == 4U && storage.usedBytes == 4U);
+        expectIncomplete(*frame, 4, 6);
     }
 
     // An array narrower than declared never shows a sample of the next row at the end of a row.
@@ -1923,6 +1945,9 @@ int main(int argc, char** argv)
         else expectStored(*frame, range.intensity.samples, 2, 2, {10.0, 20.0, 30.0, 40.0}, "narrow surface intensity");
         const auto& parts = frame->sourceComponents().front().payload.partBytes;
         assert(parts.size() == 2U && parts[1].size() == (narrowIntensity ? 4U : 8U));
+        // Heights and intensity count together, also if the Range does not use the narrow intensity.
+        if (narrowIntensity) expectIncomplete(*frame, 12, 16);
+        else expectIncomplete(*frame, 16, 24);
     }
 
     // A short sample array keeps its declared size: existing samples stay, the rest are missing.
@@ -1946,6 +1971,7 @@ int main(int argc, char** argv)
             {5.0, 6.0, std::nullopt, std::nullopt}, "short profile physical Z");
         assert(anomalies.rangeCount == 1U && anomalies.ranges[0].reason == RangeReason::TruncatedData);
         assert(anomalies.ranges[0].frameRetained && anomalies.ranges[0].rangeRetained);
+        expectIncomplete(*frame, 4, 8);
     }
 
     // Declared dimensions of zero with data present fit the delivered array instead of dropping it.
@@ -1967,6 +1993,7 @@ int main(int argc, char** argv)
         expectPhysical(*frame, frame->ranges().front().payload.z, 2, 1,
             {7.0, 8.0}, "array-sized surface physical Z");
         assert(anomalies.rangeCount == 1U && anomalies.ranges[0].reason == RangeReason::InvalidDimensions);
+        expectIncomplete(*frame);
     }
 
     // Unsupported range sample types preserve original source bytes without inventing an image.
