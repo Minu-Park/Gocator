@@ -1950,6 +1950,25 @@ int main(int argc, char** argv)
         else expectIncomplete(*frame, 16, 24);
     }
 
+    // An intensity without its last row stays a channel of the Range, and the complete heights do not change.
+    {
+        GoPxLSdk::GoDataSet dataSet;
+        auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
+        GoGdpMsgTests::setUniformSurface(*surface, 2, 2,
+            {1.0, 1.0, 1.0}, {0.0, 0.0, 0.0}, {1, 2, 3, 4}, std::vector<k16u>{10, 20}, 2, 1);
+        dataSet.Add(surface);
+        const auto frame = convertFrameWithRejection(adapter, dataSet, localSource, rejection);
+        assert(frame && frame->ranges().size() == 1U && rejection.reason == RangeReason::TruncatedData);
+        const RangeFrame& range = frame->ranges().front().payload;
+        assert(range.width == 2 && range.height == 2);
+        expectStored(*frame, range.z.samples, 2, 2, {1.0, 2.0, 3.0, 4.0}, "Z beside a short intensity");
+        expectStored(*frame, range.intensity.samples, 2, 2,
+            {10.0, 20.0, std::nullopt, std::nullopt}, "short surface intensity");
+        const auto& parts = frame->sourceComponents().front().payload.partBytes;
+        assert(parts.size() == 2U && parts[0].size() == 8U && parts[1].size() == 4U);
+        expectIncomplete(*frame, 12, 16);
+    }
+
     // A short sample array keeps its declared size: existing samples stay, the rest are missing.
     {
         TrackedContextSource storage;
