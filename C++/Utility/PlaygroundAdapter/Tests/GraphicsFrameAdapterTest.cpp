@@ -161,7 +161,7 @@ public:
     std::atomic<std::size_t> reserveCalls{0};
     std::atomic<std::size_t> requestedBytes{0};
     std::atomic<std::size_t> usedBytes{0};
-    GraphicsFrameError nextError = GraphicsFrameError::None;
+    GraphicsFrameError nextError = GraphicsFrameError::NoError;
     std::size_t budgetDelta = 0; // Subtracted from allocated limit to test reserve overflow.
     const std::byte* lastBackingBase = nullptr;
     std::function<void()> onBeginFrame;
@@ -177,7 +177,7 @@ public:
         requestedBytes.store(sampleBytes, std::memory_order_relaxed);
         usedBytes.store(0U, std::memory_order_relaxed);
         if (onBeginFrame) onBeginFrame();
-        if (nextError != GraphicsFrameError::None) {
+        if (nextError != GraphicsFrameError::NoError) {
             return nextError;
         }
         if (sampleBytes == 0U) {
@@ -202,7 +202,7 @@ struct TestConversion {
     std::optional<GraphicsFrame> frame;
     GocatorFrameAnomalies anomalies;
     GocatorFrameCaptureFacts facts;
-    GraphicsFrameError error = GraphicsFrameError::None;
+    GraphicsFrameError error = GraphicsFrameError::NoError;
 };
 
 [[nodiscard]] TestConversion convertAll(const GocatorDataSetGraphicsFrameAdapter& adapter,
@@ -215,7 +215,7 @@ struct TestConversion {
     if (!conversion.hasParts) return result;
     auto published = builder.publish();
     adapter.finishFrame(conversion, published ? &published.value() : nullptr,
-        published ? GraphicsFrameError::None : published.error(), &result.anomalies, &result.facts);
+        published ? GraphicsFrameError::NoError : published.error(), &result.anomalies, &result.facts);
     if (!published) {
         result.error = published.error();
         result.facts = {};
@@ -1327,7 +1327,7 @@ int main(int argc, char** argv)
             dataSet.Add(image);
         }
         GocatorImageRejection imageRejection;
-        GraphicsFrameError storageError = GraphicsFrameError::None;
+        GraphicsFrameError storageError = GraphicsFrameError::NoError;
         assert(!convertFrameWithRejection(adapter,
             dataSet, refusing, rejection, &imageRejection, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
@@ -1350,7 +1350,7 @@ int main(int argc, char** argv)
         GoGdpMsgTests::setImage(*image, 1, 1, GoPxLSdk::GoGdpPixelFormat::Mono8,
             std::vector<k8u>{255});
         dataSet.Add(image);
-        GraphicsFrameError storageError = GraphicsFrameError::None;
+        GraphicsFrameError storageError = GraphicsFrameError::NoError;
         assert(!convertFrameWithRejection(adapter,
             dataSet, refusing, rejection, nullptr, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
@@ -1689,7 +1689,7 @@ int main(int argc, char** argv)
         GoGdpMsgTests::setUniformSurface(*surface, 2, 1,
             {1.0, 1.0, 1.0}, {0.0, 0.0, 0.0}, {1, 2}, {});
         dataSet.Add(surface);
-        GraphicsFrameError storageError = GraphicsFrameError::None;
+        GraphicsFrameError storageError = GraphicsFrameError::NoError;
         assert(!convertFrameWithRejection(adapter,
             dataSet, refusing, rejection, nullptr, &storageError).has_value());
         assert(refusing.calls == 1U && refusing.reserveCalls == 0U);
@@ -1869,7 +1869,7 @@ int main(int argc, char** argv)
         auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
         GoGdpMsgTests::setUniformSurface(*surface, 1, 1, {1.0, 1.0, 1.0}, {0.0, 0.0, 0.0}, {5}, {});
         dataSet.Add(surface);
-        GraphicsFrameError storageError = GraphicsFrameError::None;
+        GraphicsFrameError storageError = GraphicsFrameError::NoError;
         assert(!convertFrameWithRejection(adapter,
             dataSet, shortBudget, rejection, nullptr, &storageError).has_value());
         assert(shortBudget.calls == 1U && shortBudget.reserveCalls == 1U);
@@ -2206,7 +2206,7 @@ int main(int argc, char** argv)
         unstamped.Add(profile);
         const auto plain = capture(unstamped);
         const auto& plainInfo = plain.ranges().front().descriptor.capture;
-        assert(plainInfo.time.clock == GraphicsClock::None);
+        assert(plainInfo.time.clock == GraphicsClock::NoClock);
         assert(!exposureOf(plainInfo));
         assert(!plainInfo.attributes.find(GraphicsAttributeName::EncoderValue));
         assert(plainInfo.camera.serialNumber == "191720");

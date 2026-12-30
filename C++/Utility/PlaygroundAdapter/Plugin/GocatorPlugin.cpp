@@ -515,7 +515,7 @@ private:
             }
             auto published = builder.publish();
             m_adapter.finishFrame(conversion, published ? &published.value() : nullptr,
-                published ? GraphicsFrameError::None : published.error(), &anomalies);
+                published ? GraphicsFrameError::NoError : published.error(), &anomalies);
             for (const std::string& text : gocator_warnings::anomalyWarnings(anomalies))
                 log(LogLevel::Warning, text);
             deliver(std::move(published));
