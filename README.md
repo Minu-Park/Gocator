@@ -48,6 +48,10 @@ can explicitly distinguish pixel and millimetre units, but this bundled C++ GDP 
 The adapter therefore leaves the neutral Image physical grid absent and does not convert the matrix to a pose
 until the emitted unit and coordinate convention are established by the device contract.
 
+### Gocator calibrated point validity
+
+For an explicit calibrated XYZ surface or XZ profile, the height measurement requires a valid point: a null X/Y invalidates the corresponding height in Range analysis and the read-only height view. The original coordinate codes remain independently readable, including a finite Z beside a null X/Y. The mask is generated only if such a mixed tuple has been received; missing samples remain invalid and a measured zero remains valid. Uniform Z-only grids and auxiliary intensity retain their independent validity. This restores the pre-channel-refactor product policy; it does not claim that all GoPxL firmware guarantees a mixed-null tuple has the same meaning.
+
 ## Acquisition Contract
 
 ```cpp

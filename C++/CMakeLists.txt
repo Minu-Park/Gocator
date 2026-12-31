@@ -239,6 +239,10 @@ if(GOCATOR_BUILD_PLAYGROUND_ADAPTER)
             target_link_libraries(GocatorGraphicsFrameAdapterTests PRIVATE GraphicsEngine::FrameRecord)
             target_compile_definitions(GocatorGraphicsFrameAdapterTests PRIVATE GOCATOR_TEST_FRAME_RECORD=1)
         endif()
+        if(TARGET GraphicsEngine::Cpu AND TARGET GraphicsEngine::RangeGeometry)
+            target_link_libraries(GocatorGraphicsFrameAdapterTests PRIVATE GraphicsEngine::Cpu GraphicsEngine::RangeGeometry)
+            target_compile_definitions(GocatorGraphicsFrameAdapterTests PRIVATE GOCATOR_TEST_RANGE_CONSUMERS=1)
+        endif()
         if(WIN32)
             add_test(NAME GocatorGraphicsFrameAdapterTests
                 COMMAND ${CMAKE_COMMAND} -E env
