@@ -233,6 +233,12 @@ if(GOCATOR_BUILD_PLAYGROUND_ADAPTER)
         target_link_libraries(GocatorGraphicsFrameAdapterTests
             PRIVATE Gocator::PlaygroundAdapter
         )
+        # The integrated source build can also exercise GE's private frame record.
+        # A standalone installed Plugin SDK exposes Contracts only.
+        if(TARGET GraphicsEngine::FrameRecord)
+            target_link_libraries(GocatorGraphicsFrameAdapterTests PRIVATE GraphicsEngine::FrameRecord)
+            target_compile_definitions(GocatorGraphicsFrameAdapterTests PRIVATE GOCATOR_TEST_FRAME_RECORD=1)
+        endif()
         if(WIN32)
             add_test(NAME GocatorGraphicsFrameAdapterTests
                 COMMAND ${CMAKE_COMMAND} -E env

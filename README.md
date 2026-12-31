@@ -35,6 +35,19 @@ The optional Playground adapter is disabled by default. Enable `GOCATOR_BUILD_PL
 
 The Playground device plugin is built against the installed Plugin SDK v1 with one `playground_add_device_plugin()` call in `C++/CMakeLists.txt`. Enable `GOCATOR_BUILD_PLAYGROUND_PLUGIN` (which enables the adapter) and point `CMAKE_PREFIX_PATH` at the installed SDK. The plugin sources include only `<Playground/DevicePlugin.h>`, the neutral GraphicsEngine headers and vendor headers; the Playground worker runtime owns the device thread, Single, busy refusal, lifetimes and log limits.
 
+### GoPxL image spatial facts
+
+The original source and its referring Image carry `gocator.imageResolutionX/Y`, `gocator.imageOffsetX/Y`,
+`gocator.imageFlippedX/Y`, `gocator.imageColumnBased`, `gocator.imageSpaceType`, and the SDK's
+`gocator.imageHasTransform` flag and matrix elements (`gocator.imageTransformXX` through `ZT`) when present.
+These are raw accessor values, not an assertion that the image is calibrated. GoPxL does not expose a unit
+or explicit presence flag for image resolution/offset through this C++ interface; vendor `k64F_NULL` and
+nonfinite values are omitted, as is a wholly zero report. Other finite values are retained as double (without a unit), and flags do not cause a second flip or transpose.
+The [GoPxL Script Tool image contract](https://ap.lmi3d.com/manuals/gopxl/gopxl-1.5/en-US/LMIConfocalLineProfiler/Content/Inspect_toolTopics/Script.htm)
+can explicitly distinguish pixel and millimetre units, but this bundled C++ GDP interface does not expose that choice.
+The adapter therefore leaves the neutral Image physical grid absent and does not convert the matrix to a pose
+until the emitted unit and coordinate convention are established by the device contract.
+
 ## Acquisition Contract
 
 ```cpp
