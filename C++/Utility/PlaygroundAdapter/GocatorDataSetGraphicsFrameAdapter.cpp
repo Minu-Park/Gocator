@@ -242,6 +242,51 @@ void applyCapture(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpMsg& messag
         capture.attributes.setReal(GraphicsAttributeName::ExposureTime, exposure / 1000.0, "us");
 }
 
+/** Keep the GoPxL accessor values, not an inferred pixel-to-mm mapping. The C++ SDK
+ * does not expose presence bits or a measurement-unit flag for image resolution/offset.
+ * Its default invalid k64F_NULL values and an all-zero scale/offset are not calibration. Flips and column-based storage are
+ * also recorded as reported accessor states, not applied as a second transformation.
+ */
+void applyImageSpatialFacts(GraphicsCaptureInfo& capture, const GoPxLSdk::GoGdpImage& image)
+{
+    auto& attributes = capture.attributes;
+    attributes.setBoolean("gocator.imageFlippedX", image.FlippedX());
+    attributes.setBoolean("gocator.imageFlippedY", image.FlippedY());
+    attributes.setBoolean("gocator.imageColumnBased", image.ColumnBased());
+    attributes.setInteger("gocator.imageSpaceType", image.SpaceType());
+    const auto resolution = image.Resolution();
+    const auto offset = image.Offset();
+    const auto valid = [](const double value) { return std::isfinite(value) && !k64f_IsNull(value); };
+    const auto real = [&](const char* name, const double value) {
+        if (valid(value)) attributes.setReal(name, value);
+    };
+    const auto nonzero = [&](const double value) { return valid(value) && value != 0.0; };
+    if (nonzero(resolution.x) || nonzero(resolution.y) || nonzero(offset.x) || nonzero(offset.y)) {
+        real("gocator.imageResolutionX", resolution.x);
+        real("gocator.imageResolutionY", resolution.y);
+        real("gocator.imageOffsetX", offset.x);
+        real("gocator.imageOffsetY", offset.y);
+    }
+    // SpaceType=image has no defined transform-application semantics in GoGdpMsg.h.
+    // Retain the exact matrix when present, without applying it or assigning units.
+    attributes.setBoolean("gocator.imageHasTransform", image.HasTransform());
+    if (image.HasTransform()) {
+        const auto& t = image.Transform();
+        real("gocator.imageTransformXX", t.XX());
+        real("gocator.imageTransformXY", t.XY());
+        real("gocator.imageTransformXZ", t.XZ());
+        real("gocator.imageTransformXT", t.XT());
+        real("gocator.imageTransformYX", t.YX());
+        real("gocator.imageTransformYY", t.YY());
+        real("gocator.imageTransformYZ", t.YZ());
+        real("gocator.imageTransformYT", t.YT());
+        real("gocator.imageTransformZX", t.ZX());
+        real("gocator.imageTransformZY", t.ZY());
+        real("gocator.imageTransformZZ", t.ZZ());
+        real("gocator.imageTransformZT", t.ZT());
+    }
+}
+
 /** Bytes that the arrays of a message must have for the size it declares, and how many of them arrived. */
 struct Delivery
 {
@@ -1133,6 +1178,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         auto original = builder.addSourceComponent(sourceId, layout.layout, parts,
             "GDP image source", "primary");
         applyCapture(original.capture(), image, stamp, sensor);
+        applyImageSpatialFacts(original.capture(), image);
         layout.delivery.mark(original.capture());
         auto& attributes = original.capture().attributes;
         attributes.setText("gocator.dataSourceId", image.DataSourceId());
@@ -1146,6 +1192,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         auto imageResource = builder.addImage(name.id, original, name.display, "primary");
         imageResource.descriptor().registration = GraphicsImageRegistration::Unregistered;
         applyCapture(imageResource.capture(), *part->message, stamp, sensor);
+        applyImageSpatialFacts(imageResource.capture(), image);
         layout.delivery.mark(imageResource.capture());
     }
 

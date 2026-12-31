@@ -7,6 +7,9 @@
 #include "Internal/GocatorSdkRuntime.h"
 
 #include <GraphicsEngine/GraphicsFrame.h>
+#if defined(GOCATOR_TEST_FRAME_RECORD)
+#include "framerecord/GraphicsFrameRecord.h"
+#endif
 
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpImage.h>
@@ -369,6 +372,21 @@ public:
         message.pixelFormat = format;
         kArray2_Construct(message.pixels.Ref(), kTypeOf(k8u), height, rowBytes, kNULL);
         std::memcpy(kArray2_DataT(message.pixels.Get(), k8u), bytes.data(), bytes.size());
+    }
+
+    static void setImageSpatialFacts(GoPxLSdk::GoGdpImage& image,
+                                     const kPoint64f resolution, const kPoint64f offset,
+                                     const bool flipX, const bool flipY, const bool columnBased)
+    {
+        image.resolution = resolution;
+        image.offset = offset;
+        image.flippedX = flipX;
+        image.flippedY = flipY;
+        image.columnBased = columnBased;
+        image.attributes.spaceType = 2U;
+        image.attributes.hasTransform = true;
+        image.attributes.transform.xt = 17.125;
+        image.attributes.transform.yt = -3.75;
     }
 
     static void setImageHeight(GoPxLSdk::GoGdpImage& message, const k32u height)
@@ -1012,6 +1030,82 @@ int main(int argc, char** argv)
     GocatorRangeRejection rejection;
     assert(!convertFrameWithRejection(adapter, empty, localSource, rejection).has_value());
     assert(rejection.reason == RangeReason::MissingRange);
+
+    // The SDK does not distinguish pixel units from mm for these getters. Store
+    // what it returned on both resources without changing any pixel or asserting a grid.
+    for (const bool spatialFacts : {false, true}) {
+        GoPxLSdk::GoDataSet dataSet;
+        auto image = std::make_shared<GoPxLSdk::GoGdpImage>();
+        const std::vector<k8u> pixels{3, 44, 155, 222};
+        GoGdpMsgTests::setImage(*image, 2, 2, GoPxLSdk::GoGdpPixelFormat::Mono8, pixels);
+        if (spatialFacts) GoGdpMsgTests::setImageSpatialFacts(*image,
+            {0.020000000000000004, 0.125}, {-1.75, 0.0}, true, false, true);
+        dataSet.Add(image);
+        const auto frame = convertFrame(adapter, dataSet, localSource);
+        assert(frame && frame->images().size() == 1U && frame->sourceComponents().size() == 1U);
+        const auto& original = frame->sourceComponents().front();
+        const auto& shown = frame->images().front();
+        assert(!shown.payload.physicalGrid && shown.payload.physicalGridReferenceId.empty());
+        assert(original.payload.partBytes.front().size() == pixels.size());
+        assert(std::memcmp(original.payload.partBytes.front().data(), pixels.data(), pixels.size()) == 0);
+        expectStored(*frame, shown.payload.channels[0], 2, 2, {3.0, 44.0, 155.0, 222.0}, "spatial facts image");
+        const auto checkFacts = [&](const GraphicsCaptureInfo* capture) {
+            const auto& attrs = capture->attributes;
+            const auto flag = [&](const char* name, bool expected) {
+                const auto* value = attrs.find(name);
+                assert(value && value->type == GraphicsAttributeType::Boolean && value->integer == expected);
+            };
+            const auto real = [&](const char* name, double expected) {
+                const auto* value = attrs.find(name);
+                if (!spatialFacts) assert(!value);
+                else assert(value && value->type == GraphicsAttributeType::Real && value->real == expected && value->unit.empty());
+            };
+            flag("gocator.imageFlippedX", spatialFacts);
+            flag("gocator.imageFlippedY", false);
+            flag("gocator.imageColumnBased", spatialFacts);
+            flag("gocator.imageHasTransform", spatialFacts);
+            const auto* space = attrs.find("gocator.imageSpaceType");
+            assert(space && space->type == GraphicsAttributeType::Integer && space->integer == (spatialFacts ? 2 : 0));
+            real("gocator.imageResolutionX", 0.020000000000000004);
+            real("gocator.imageResolutionY", 0.125);
+            real("gocator.imageOffsetX", -1.75);
+            real("gocator.imageOffsetY", 0.0);
+            real("gocator.imageTransformXX", 1.0);
+            real("gocator.imageTransformXT", 17.125);
+            real("gocator.imageTransformYT", -3.75);
+            real("gocator.imageTransformZZ", 1.0);
+            assert(!capture->pose && !capture->camera.calibration);
+        };
+        checkFacts(&original.descriptor.capture);
+        checkFacts(&shown.descriptor.capture);
+#if defined(GOCATOR_TEST_FRAME_RECORD)
+        // The canonical frame record carries metadata and references the same samples.
+        struct Storage final : GraphicsSampleLocator, GraphicsSampleProvider {
+            GraphicsSpan<std::uint8_t> bytes;
+            GraphicsResult<GraphicsStoragePlace> locate(const void* data, std::size_t size,
+                std::size_t) const noexcept override {
+                if (data != bytes.data() || size != bytes.size()) return GraphicsFrameError::InvalidInput;
+                return GraphicsStoragePlace{};
+            }
+            GraphicsResult<GraphicsSpan<std::uint8_t>> samples(const GraphicsStoragePlace& place,
+                std::uint64_t size, std::size_t) const noexcept override {
+                if (place.storage || place.offset || size != bytes.size()) return GraphicsFrameError::InvalidInput;
+                return bytes;
+            }
+        } storage;
+        storage.bytes = original.payload.partBytes.front();
+        std::vector<std::uint8_t> record;
+        assert(writeGraphicsFrameRecord(*frame, storage, record));
+        auto restored = readGraphicsFrameRecord(record.data(), record.size(), storage, GraphicsFrameContext::local());
+        assert(restored && restored.value().sourceComponents().size() == 1U && restored.value().images().size() == 1U);
+        checkFacts(&restored.value().sourceComponents().front().descriptor.capture);
+        checkFacts(&restored.value().images().front().descriptor.capture);
+        assert(!restored.value().images().front().payload.physicalGrid);
+        expectStored(restored.value(), restored.value().images().front().payload.channels[0], 2, 2,
+            {3.0, 44.0, 155.0, 222.0}, "spatial facts frame record");
+        assert(restored.value().sourceComponents().front().payload.partBytes.front().data() == storage.bytes.data());
+#endif
+    }
 
     // An empty dataset yields no parts; the SDK caller reports that as one failed frame.
 
