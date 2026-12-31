@@ -10,6 +10,10 @@
 #if defined(GOCATOR_TEST_FRAME_RECORD)
 #include "framerecord/GraphicsFrameRecord.h"
 #endif
+#if defined(GOCATOR_TEST_RANGE_CONSUMERS)
+#include "data/GraphicsCpuHistogram.h"
+#include "data/GraphicsRangeGeometry.h"
+#endif
 
 #include <GoPxLSdk/GoDataSet.h>
 #include <GoPxLSdk/GoGdpMsg/GoGdpImage.h>
@@ -1641,6 +1645,58 @@ int main(int argc, char** argv)
             {1.0 * 0.3 + 300.3, 3.0 * 0.3 + 300.3}, "double precision physical Z");
     }
 
+    // A calibrated point requires all of its reported spatial coordinates. A valid
+    // Z code at a null X/Y stays independently readable, but is not a measured point.
+    // A real zero height is a valid result. Intensity stays an independent field.
+    for (const bool mixed : {true, false}) {
+        TrackedContextSource storage;
+        GoPxLSdk::GoDataSet dataSet;
+        auto surface = std::make_shared<GoPxLSdk::GoGdpSurfacePointCloud>();
+        const std::vector<kPoint3d16s> points{
+            {1, 2, 4}, {mixed ? kNullSample : k16s{2}, 3, 6},
+            {3, mixed ? kNullSample : k16s{4}, 8}, {4, 5, 0}, {5, 6, kNullSample}};
+        GoGdpMsgTests::setSurfacePointCloud(*surface, 5, 1, {1., 1., 0.25}, {0., 0., 0.},
+            points, {10, 20, 30, 40, 50});
+        dataSet.Add(surface);
+        const auto frame = convertFrame(adapter, dataSet, storage);
+        assert(frame && frame->ranges().size() == 1U);
+        const auto& resource = frame->ranges().front();
+        const auto& range = resource.payload;
+        assert(static_cast<bool>(range.z.validity) == mixed);
+        const auto& original = frame->sourceComponents().front().payload.partBytes.front();
+        assert(original.sizeBytes() == points.size() * sizeof(kPoint3d16s));
+        assert(std::memcmp(original.data(), points.data(), original.sizeBytes()) == 0);
+        expectStored(*frame, range.z.samples, 5, 1, {4., 6., 8., 0., -32768.}, "tuple original Z");
+        const Expected valid = mixed ? Expected{1., std::nullopt, std::nullopt, 0., std::nullopt}
+                                     : Expected{1., 1.5, 2., 0., std::nullopt};
+        expectPhysical(*frame, range.z, 5, 1, valid, "calibrated whole-point Z");
+        expectPhysical(*frame, range.intensity, 5, 1, {10., 20., 30., 40., 50.}, "independent tuple intensity");
+        const auto height = rangeHeightView(*frame, resource.descriptor.id);
+        assert(height && !height->physicalGrid());
+        const auto reader = height->read();
+        assert(reader && reader.value(1, 0) == 6. && reader.value(2, 0) == 8.);
+        assert(reader.physical(1, 0) == valid[1] && reader.physical(2, 0) == valid[2]);
+        assert(reader.physical(3, 0) == 0. && !reader.physical(4, 0));
+        if (mixed) expectStored(*frame, range.z.validity, 5, 1, {1., 0., 0., 1., 0.}, "tuple mask");
+#if defined(GOCATOR_TEST_RANGE_CONSUMERS)
+        const GraphicsRangeHandle handle(*frame, resource);
+        const GraphicsRangeReader rangeReader(handle);
+        const GraphicsCpu::RectangleRoi roi{2., 0., 5., 1., 0.};
+        const auto histogram = GraphicsCpu::histogramRectangle(rangeReader, RangeFrameChannel::Range,
+            GraphicsLengthUnit::Millimeter, roi);
+        assert(histogram && histogram.value().statistics.total == 5U
+            && histogram.value().statistics.count == (mixed ? 2U : 4U)
+            && histogram.value().statistics.minimum == 0.
+            && histogram.value().statistics.maximum == (mixed ? 1. : 2.)
+            && histogram.value().statistics.mean == (mixed ? 0.5 : 1.125));
+        const auto intensity = GraphicsCpu::histogramRectangle(rangeReader, RangeFrameChannel::Intensity,
+            GraphicsLengthUnit::Millimeter, roi);
+        assert(intensity && intensity.value().statistics.count == 5U);
+        const auto points3d = GraphicsRangeGeometry::buildPointCloud(GraphicsFrameContext::local(), handle);
+        assert(points3d && points3d.value()->pointCount == (mixed ? 2U : 4U));
+#endif
+    }
+
     // Surface point cloud keeps per-axis calibration and null codes on the field channels.
     {
         TrackedContextSource storage;
@@ -1667,11 +1723,12 @@ int main(int argc, char** argv)
         expectStored(*converted, frame.z.samples, 2, 1, {4.0, 2.0}, "surface stored Z");
         expectPhysical(*converted, frame.x, 2, 1, {11.0, std::nullopt}, "surface physical X");
         expectPhysical(*converted, frame.y, 2, 1, {20.75, 20.25}, "surface physical Y");
-        expectPhysical(*converted, frame.z, 2, 1, {7.0, 3.0}, "surface physical Z");
+        expectPhysical(*converted, frame.z, 2, 1, {7.0, std::nullopt}, "surface physical Z");
         expectStored(*converted, frame.intensity.samples, 2, 1, {7.0, 8.0}, "surface intensity stored");
         expectPhysical(*converted, frame.intensity, 2, 1, {7.0, 8.0}, "surface intensity physical");
         assert(frame.frameId == "7");
-        assert(converted->ranges().front().descriptor.derivedFromSources.empty());
+        assert(converted->ranges().front().descriptor.derivedFromSources.size() == 1U);
+        assert(converted->ranges().front().descriptor.derivedFromSources.front().sourceComponentId == "gdp-original-1");
         assert(storage.calls == 1U && storage.usedBytes == storage.requestedBytes);
         assert(converted->sourceComponents().front().payload.layout.parts.size() == 2U);
         const auto sourceChannels = graphicsChannelLayout(
@@ -1702,7 +1759,7 @@ int main(int argc, char** argv)
         expectStored(*converted, frame.z.samples, 2, 1, {2.0, 3.0}, "profile stored Z");
         expectStored(*converted, frame.y.samples, 2, 1, {0.0, 0.0}, "profile computed Y");
         expectPhysical(*converted, frame.x, 2, 1, {12.0, std::nullopt}, "profile physical X");
-        expectPhysical(*converted, frame.z, 2, 1, {0.0, 0.5}, "profile physical Z");
+        expectPhysical(*converted, frame.z, 2, 1, {0.0, std::nullopt}, "profile physical Z");
         expectPhysical(*converted, frame.y, 2, 1, {0.0, 0.0}, "profile physical Y");
         expectStored(*converted, frame.intensity.samples, 2, 1, {5.0, 9.0}, "profile intensity stored");
         expectPhysical(*converted, frame.intensity, 2, 1, {5.0, 9.0}, "profile intensity physical");
@@ -1718,6 +1775,39 @@ int main(int argc, char** argv)
         assert(sourceChannels.channels[0].role == GraphicsChannelRole::CoordinateA);
         assert(sourceChannels.channels[1].role == GraphicsChannelRole::CoordinateC);
         assert(sourceChannels.channels[2].role == GraphicsChannelRole::Intensity);
+    }
+
+    // A short profile with a mixed-null delivered tuple needs a mask, but the
+    // declared missing tail must stay invalid; it cannot borrow another row.
+    {
+        TrackedContextSource storage;
+        GoPxLSdk::GoDataSet dataSet;
+        auto profile = std::make_shared<GoPxLSdk::GoGdpProfilePointCloud>();
+        GoGdpMsgTests::setProfilePointCloud(*profile, 2, {1., 0., 0.5}, {0., 0., -1.},
+            {{1, 2}, {kNullSample, 3}}, {5, 9});
+        GoGdpMsgTests::setProfilePointCloudWidth(*profile, 4);
+        dataSet.Add(profile);
+        const auto frame = convertFrame(adapter, dataSet, storage);
+        assert(frame && frame->ranges().size() == 1U);
+        const auto& resource = frame->ranges().front();
+        const auto& range = resource.payload;
+        expectStored(*frame, range.z.samples, 4, 1, {2., 3., std::nullopt, std::nullopt}, "short tuple original Z");
+        expectStored(*frame, range.z.validity, 4, 1, {1., 0., 0., 0.}, "short tuple validity");
+        expectPhysical(*frame, range.z, 4, 1, {0., std::nullopt, std::nullopt, std::nullopt}, "short profile whole-point Z");
+        expectPhysical(*frame, range.intensity, 4, 1, {5., 9., std::nullopt, std::nullopt}, "short profile independent intensity");
+        const auto height = rangeHeightView(*frame, resource.descriptor.id);
+        assert(height && height->read().physical(0,0) == 0. && !height->read().physical(1,0));
+#if defined(GOCATOR_TEST_RANGE_CONSUMERS)
+        const GraphicsRangeHandle handle(*frame, resource);
+        const GraphicsRangeReader rangeReader(handle);
+        const GraphicsCpu::RectangleRoi roi{1.5, 0., 4., 1., 0.};
+        const auto histogram = GraphicsCpu::histogramRectangle(rangeReader, RangeFrameChannel::Range,
+            GraphicsLengthUnit::Millimeter, roi);
+        assert(histogram && histogram.value().statistics.total == 4U
+            && histogram.value().statistics.count == 1U && histogram.value().statistics.mean == 0.);
+        const auto points3d = GraphicsRangeGeometry::buildPointCloud(GraphicsFrameContext::local(), handle);
+        assert(points3d && points3d.value()->pointCount == 1U);
+#endif
     }
 
     // Uniform profiles use a single row, eight-bit intensity and the dataset id
@@ -1907,7 +1997,7 @@ int main(int argc, char** argv)
                     {99.0}, "img+cloud stored pixel");
                 const RangeFrame& range = converted.ranges().front().payload;
                 expectPhysical(converted, range.x, 2, 1, {11.0, std::nullopt}, "img+cloud physical X");
-                expectPhysical(converted, range.z, 2, 1, {7.0, 3.0}, "img+cloud physical Z");
+                expectPhysical(converted, range.z, 2, 1, {7.0, std::nullopt}, "img+cloud physical Z");
             });
         }
 

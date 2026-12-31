@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Restore calibrated whole-point height validity for explicit Gocator XYZ/XZ measurements, while preserving the original per-axis codes and independent intensity.
+
 - Preserve GoPxL image resolution, offset, orientation and reported transform facts on the original and referring image without altering pixel data or guessing the physical coordinate mapping.
 
 - Keep the heights as codes on the pixel grid if a message gives no distance for Z. Before, all of them became one value in millimeters. Points without a distance for X or Y are on the pixel grid and keep their physical heights.

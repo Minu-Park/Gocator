@@ -715,6 +715,35 @@ struct RangeGeometry
     std::uint8_t intensityBits = 0;
 };
 
+/** Visit the complete original XYZ/XZ tuples that lie in the fitted grid. A short
+ * row cannot borrow bytes from the next row; an absent tail is never visited.
+ * The callback may stop the scan. Values are native SDK words, not derived floats.
+ */
+template <typename Visit>
+bool visitPointTuples(const RangeInput& input, const RangeGeometry& geometry, Visit&& visit)
+{
+    static_assert(sizeof(kPoint3d16s) == 3U * sizeof(std::int16_t));
+    static_assert(sizeof(kPoint16s) == 2U * sizeof(std::int16_t));
+    const auto& source = input.samples;
+    const auto width = static_cast<std::size_t>(geometry.width);
+    const auto height = static_cast<std::size_t>(geometry.height);
+    for (std::size_t row = 0; row < (std::min)(height, source.rows); ++row) {
+        const auto start = row * source.rowBytes;
+        if (start >= source.bytes) break;
+        const auto available = (std::min)(source.rowBytes, source.bytes - start);
+        const auto columns = (std::min)(width, available / source.itemSize);
+        for (std::size_t column = 0; column < columns; ++column) {
+            std::int16_t codes[3]{};
+            std::memcpy(codes, source.data + start + column * source.itemSize, source.itemSize);
+            const bool placed = codes[geometry.xChannel] != kNullSample
+                && (!geometry.hasY || codes[geometry.yChannel] != kNullSample);
+            const bool heightPresent = codes[geometry.zChannel] != kNullSample;
+            if (visit(row * width + column, placed, heightPresent)) return true;
+        }
+    }
+    return false;
+}
+
 /** Original range arrays and an optional fitted range geometry. */
 struct RangePartPlan
 {
@@ -1233,6 +1262,7 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         const RangePart* part = nullptr;
         GraphicsFrameBuilder::Range range;
         std::optional<GraphicsFrameBuilder::Samples<float>> computedY;
+        std::optional<GraphicsFrameBuilder::Samples<std::uint8_t>> heightValidity;
     };
     std::array<std::optional<AddedRange>, kMaxParts> addedRanges;
     std::size_t addedRangeCount = 0;
@@ -1306,27 +1336,45 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         if (hasExplicitXY && geometry.computedY) {
             computedY.emplace(range.addY<float>());
         }
+        // Preserve the established product policy: an explicit calibrated XYZ/XZ
+        // height is measured at a valid point, not at a null X or Y. The original
+        // channels remain independently readable. Avoid allocating a mask unless
+        // it invalidates a present Z that its own null code would not invalidate.
+        std::optional<GraphicsFrameBuilder::Samples<std::uint8_t>> heightValidity;
+        if (hasExplicitXY && geometry.hasX && visitPointTuples(input, geometry,
+            [](std::size_t, bool placed, bool heightPresent) { return heightPresent && !placed; })) {
+            heightValidity.emplace(range.addValidity(fields.z));
+        }
         applyCapture(range.capture(), *part->message, stamp, sensor);
         part->planned.delivery.mark(range.capture());
-        if (hasExplicitXY && geometry.computedY) {
+        if (computedY || heightValidity) {
             range.descriptor().derivedFromSources.push_back({part->sourceId, std::nullopt});
         }
         addedRanges[addedRangeCount++].emplace(
-            AddedRange{&*part, range, std::move(computedY)});
+            AddedRange{&*part, range, std::move(computedY), std::move(heightValidity)});
     }
 
-    // Fill the computed Y values. Null samples mean the builder refused the memory; the
-    // publish result carries that error to the caller.
+    // Fill derived values. Null pointers mean the builder refused storage; publish
+    // carries the error to the caller. Keep all absent tuples invalid in a mask.
     for (auto& added : addedRanges) {
-        if (!added || !added->computedY) continue;
-        auto* const y = added->computedY->data();
-        if (y == nullptr) {
-            if (!conversion.storageFailed) noteStorageRefused();
-            continue;
+        if (!added) continue;
+        const auto& geometry = *added->part->planned.range;
+        const std::size_t samples = static_cast<std::size_t>(geometry.width) * geometry.height;
+        if (added->computedY) {
+            auto* const y = added->computedY->data();
+            if (y) std::fill_n(y, samples, 0.0F);
+            else noteStorageRefused();
         }
-        const std::size_t width = static_cast<std::size_t>(added->part->planned.range->width);
-        const std::size_t height = static_cast<std::size_t>(added->part->planned.range->height);
-        std::fill_n(y, width * height, 0.0F);
+        if (added->heightValidity) {
+            auto* const mask = added->heightValidity->data();
+            if (!mask) { noteStorageRefused(); continue; }
+            std::fill_n(mask, samples, std::uint8_t{0});
+            visitPointTuples(added->part->planned.original, geometry,
+                [&](std::size_t index, bool placed, bool heightPresent) {
+                    mask[index] = placed && heightPresent ? 1U : 0U;
+                    return false;
+                });
+        }
     }
 
     const GoPxLSdk::GoGdpMsg& primaryMsg = firstRangePart() ? *firstRangePart()->message
