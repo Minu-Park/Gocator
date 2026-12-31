@@ -1679,6 +1679,51 @@ int main(int argc, char** argv)
             RangeFrameXYCoordinateMode::PixelGrid, 1.0, 1.0, 0.0, 0.0);
     }
 
+    // A distance of 0 would give every sample the same value. Without one of Z the heights stay codes; without one of X or
+    // Y the points lie on the pixel grid.
+    {
+        const auto expectCodes = [&](GoPxLSdk::GoDataSet& dataSet, const char* const what) {
+            const auto converted = convertFrame(adapter, dataSet, localSource);
+            assert(converted.has_value());
+            const RangeFrame& frame = converted->ranges().front().payload;
+            assert(frame.xyCoordinateMode == RangeFrameXYCoordinateMode::PixelGrid && !frame.x && !frame.y);
+            assert(frame.lengthUnit == GraphicsLengthUnit::Unspecified);
+            assert(frame.rangeField.domain == MeasurementValueDomain::Native && frame.rangeField.unitSymbol.empty());
+            expectPhysical(*converted, frame.z, 2, 1, {4.0, std::nullopt}, what);
+        };
+        GoPxLSdk::GoDataSet surfaceSet;
+        auto surface = std::make_shared<GoPxLSdk::GoGdpSurfaceUniform>();
+        GoGdpMsgTests::setUniformSurface(*surface, 2, 1, {0.25, 0.5, 0.0}, {10.0, 20.0, 30.0}, {4, kNullSample}, {});
+        surfaceSet.Add(surface);
+        expectCodes(surfaceSet, "uniform surface without a Z distance");
+
+        GoPxLSdk::GoDataSet cloudSet;
+        auto cloud = std::make_shared<GoPxLSdk::GoGdpSurfacePointCloud>();
+        GoGdpMsgTests::setSurfacePointCloud(*cloud, 2, 1, {0.5, 0.25, 0.0}, {10.0, 20.0, -1.0},
+            {{2, 3, 4}, {5, 6, kNullSample}});
+        cloudSet.Add(cloud);
+        expectCodes(cloudSet, "point cloud without a Z distance");
+
+        GoPxLSdk::GoDataSet profileSet;
+        auto profile = std::make_shared<GoPxLSdk::GoGdpProfilePointCloud>();
+        GoGdpMsgTests::setProfilePointCloud(*profile, 2, {0.5, 0.0, 0.0}, {10.0, 0.0, -1.0},
+            {{2, 4}, {5, kNullSample}});
+        profileSet.Add(profile);
+        expectCodes(profileSet, "profile without a Z distance");
+
+        GoPxLSdk::GoDataSet flatSet;
+        auto flat = std::make_shared<GoPxLSdk::GoGdpSurfacePointCloud>();
+        GoGdpMsgTests::setSurfacePointCloud(*flat, 2, 1, {0.5, 0.0, 2.0}, {10.0, 20.0, -1.0},
+            {{2, 3, 4}, {5, 6, 8}});
+        flatSet.Add(flat);
+        const auto onGrid = convertFrame(adapter, flatSet, localSource);
+        assert(onGrid.has_value());
+        const RangeFrame& frame = onGrid->ranges().front().payload;
+        expectRange(frame, 2, 1, RangeFrameXYCoordinateMode::PixelGrid, 1.0, 1.0, 0.0, 0.0);
+        assert(!frame.x && !frame.y && frame.rangeField.domain == MeasurementValueDomain::Calibrated);
+        expectPhysical(*onGrid, frame.z, 2, 1, {7.0, 15.0}, "point cloud without a Y distance");
+    }
+
     // A refused range context drops the frame before any reserve or copy.
     {
         TrackedContextSource refusing;

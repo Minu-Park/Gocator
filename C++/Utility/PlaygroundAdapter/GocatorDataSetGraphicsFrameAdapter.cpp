@@ -1197,12 +1197,18 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
         auto range = builder.addRange(name.id, geometry.width, geometry.height,
                                       name.display, "primary");
         RangeFrame& fields = *range;
-        fields.lengthUnit = GraphicsLengthUnit::Millimeter;
+        // With a distance of 0 every sample would have the same value, so it is no calibration.
+        const auto given = [](const double distance) {
+            return std::isfinite(distance) && distance != 0.0;
+        };
+        // Without a distance of Z the heights stay the codes of the sensor, on the pixel grid and without a unit.
+        const bool hasHeights = given(input.resolution.z) && std::isfinite(input.offset.z);
+        if (hasHeights) fields.lengthUnit = GraphicsLengthUnit::Millimeter;
         fields.rangeField = {
             "gocator.range",
             "Range",
-            "mm",
-            MeasurementValueDomain::Calibrated,
+            hasHeights ? "mm" : "",
+            hasHeights ? MeasurementValueDomain::Calibrated : MeasurementValueDomain::Native,
             MeasurementSampleKind::GridSample,
             16U};
         fields.intensityField = {
@@ -1222,20 +1228,20 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             field.offset = offset;
             if (invalid) field.invalidValue = kNullSample;
         };
-        setField(fields.z, geometry.zChannel, input.resolution.z, input.offset.z, true);
-        if (geometry.hasX)
+        setField(fields.z, geometry.zChannel, hasHeights ? input.resolution.z : 1.0,
+                 hasHeights ? input.offset.z : 0.0, true);
+        const bool hasExplicitXY = hasHeights && (geometry.hasX || geometry.computedY)
+            && (!geometry.hasX || given(input.resolution.x)) && (!geometry.hasY || given(input.resolution.y));
+        if (hasExplicitXY && geometry.hasX)
             setField(fields.x, geometry.xChannel, input.resolution.x, input.offset.x, true);
-        if (geometry.hasY)
+        if (hasExplicitXY && geometry.hasY)
             setField(fields.y, geometry.yChannel, input.resolution.y, input.offset.y, true);
         if (geometry.hasIntensity) {
             fields.intensity.samples = {part->sourceId, geometry.intensityChannel};
         }
-        const auto given = [](const double distance) {
-            return std::isfinite(distance) && distance != 0.0;
-        };
-        if (geometry.hasX || geometry.computedY) {
+        if (hasExplicitXY) {
             fields.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
-        } else if (given(input.resolution.x)
+        } else if (hasHeights && !geometry.hasX && given(input.resolution.x)
                    && (input.profile || given(input.resolution.y))) {
             fields.xyCoordinateMode = RangeFrameXYCoordinateMode::UniformPhysical;
             fields.xScale = input.resolution.x;
@@ -1250,12 +1256,12 @@ GocatorDataSetGraphicsFrameAdapter::Conversion GocatorDataSetGraphicsFrameAdapte
             fields.yOffset = 0.0;
         }
         std::optional<GraphicsFrameBuilder::Samples<float>> computedY;
-        if (geometry.computedY) {
+        if (hasExplicitXY && geometry.computedY) {
             computedY.emplace(range.addY<float>());
         }
         applyCapture(range.capture(), *part->message, stamp, sensor);
         part->planned.delivery.mark(range.capture());
-        if (geometry.computedY) {
+        if (hasExplicitXY && geometry.computedY) {
             range.descriptor().derivedFromSources.push_back({part->sourceId, std::nullopt});
         }
         addedRanges[addedRangeCount++].emplace(
