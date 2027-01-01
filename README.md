@@ -179,3 +179,52 @@ Set `CMAKE_BUILD_TYPE=Release` for a single-configuration generator. The staged
 package links no Qt, `Playground::UI` (DesignSystem) library or OpenGL; check
 its binaries with `otool -L` on macOS, `readelf -d` on Linux or `dumpbin` on
 Windows.
+
+### Pinned published SDK validation (standalone repository)
+
+After the SDK is published, run the independent consumer entry point from a
+Gocator checkout, with Python 3.11+, CMake/Ninja, the native Release toolchain
+(MSVC x64 on Windows, Apple Clang arm64 on macOS), the repository's bundled
+GoPxL SDK and a Qt 6 kit for owner tests:
+
+```sh
+python3 -B .github/scripts/check_published_sdk.py --qt-prefix "<Qt-prefix>"
+```
+
+It pins `v1.0.0-sdk` on `Minu-Park/Basler-Playground` in source (no `latest`,
+Playground checkout, credentials, or draft fallback). It checks the exact
+stable public release, downloads `sdk-artifacts.json` and its exact ZIP,
+verifies the SHA-256 before fresh extraction, checks the installed content
+index and clean Release build identity, and uses only that extracted SDK for
+CMake. It runs the complete Gocator core and SDK owner-test roster and stages
+`build/published-sdk/plugin/packages/Release/plugins/gocator/current`.
+The staged `sdkCoreVersion` and `minimumCoreVersion` must both equal the SDK
+version; the staged build identity must match the verified extracted SDK.
+The staged module, icon and GoPxL runtime libraries are checked, and private
+Qt runtime files are refused. A future 1.x SDK upgrade is a reviewed change
+to the pinned `SDK_VERSION`, not an implicit newer download. Choose a fresh
+`--build-dir` for subsequent runs.
+
+A locally prepared candidate can use the same verifier and build entry point
+by providing the directory containing the release-format manifest and archive:
+
+```sh
+python3 -B .github/scripts/check_published_sdk.py --local-release-dir "<candidate-files>" --build-dir build/local-sdk-candidate --qt-prefix "<Qt-prefix>"
+```
+
+This is explicitly local candidate evidence, not public-release acceptance;
+the override is unavailable in hosted CI. The independent
+`Gocator Published SDK Validation` workflow is manual-only until the exact SDK
+is published and the owner separately approves activation. The macOS job uses
+Apple Silicon because that is the bundled GoPxL target; it is release-consumer
+validation, not a new routine Core PR merge gate. Existing Gocator Core CI
+runs the new offline verifier fixtures without downloading the SDK; its Core
+build/tests and Playground integrated pinned-consumer lane stay unchanged.
+Linux remains a development test, not a released Playground binary.
+
+This entry point stages a package for validation; it does not publish tags,
+GitHub releases, catalog entries, or runtime archives. The GoPxL SDK files
+remain governed by the vendor license and compatibility matrix; validating
+package contents does not grant redistribution rights. Public package release
+and the target Core/GoPxL firmware compatibility and physical acquisition
+checks remain separate owner decisions.
